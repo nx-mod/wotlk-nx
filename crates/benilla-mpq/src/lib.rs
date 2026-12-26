@@ -84,12 +84,12 @@ struct Index {
     block_table: Vec<BlockEntry>,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "horizon")))]
 struct ReaderPool {
     file: File,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "horizon")))]
 impl ReaderPool {
     fn new(_path: PathBuf, file: File) -> Self {
         Self { file }
@@ -114,6 +114,27 @@ impl ReaderPool {
             }
         }
         Ok(())
+    }
+}
+
+/// On the Switch, devkitA64's newlib has no `pread`, so positional I/O uses a locked seek and read.
+#[cfg(target_os = "horizon")]
+struct ReaderPool {
+    file: std::sync::Mutex<File>,
+}
+
+#[cfg(target_os = "horizon")]
+impl ReaderPool {
+    fn new(_path: PathBuf, file: File) -> Self {
+        Self {
+            file: std::sync::Mutex::new(file),
+        }
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let mut file = self.file.lock().unwrap_or_else(|p| p.into_inner());
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(buf)
     }
 }
 

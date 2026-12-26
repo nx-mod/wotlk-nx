@@ -184,7 +184,7 @@ pub(crate) struct CursorLive<'w, 's> {
     displayed: Option<ResMut<'w, DisplayedCursor>>,
     restore: Option<ResMut<'w, CursorRestore>>,
     /// The art refresh's queue; macOS rebuilds the cursor in its own drive instead.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(any(target_os = "macos", target_os = "horizon"), allow(dead_code))]
     commands: Commands<'w, 's>,
 }
 
@@ -220,14 +220,14 @@ impl CursorLive<'_, '_> {
             displayed.0 = shown;
             restore.base = Some(base);
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "horizon")))]
         {
             let icon = write.payload_icon;
             self.commands.queue(move |world: &mut World| {
                 other::refresh_cursor_art(world, shown, icon);
             });
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "horizon"))]
         let _ = write.payload_icon;
         true
     }
@@ -236,7 +236,7 @@ impl CursorLive<'_, '_> {
     /// and the payload's icon (`0x6162c0`), as the setter's texture release (`0x6164b0` at
     /// `0x616506`) and the clear's drop (`0x6167e0` at `0x6167f3`) do.
     pub(crate) fn payload_changed(&mut self, icon: Option<String>) {
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "horizon")))]
         {
             let Some(shown) = self.displayed.as_deref().map(|d| d.0) else {
                 return;
@@ -245,7 +245,7 @@ impl CursorLive<'_, '_> {
                 other::refresh_cursor_art(world, shown, icon);
             });
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "horizon"))]
         let _ = icon;
     }
 }
@@ -313,7 +313,7 @@ fn park_displayed_cursor(world: &mut World) {
     if let Some(mut restore) = world.get_resource_mut::<CursorRestore>() {
         restore.base = None;
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "horizon")))]
     other::refresh_cursor_art(world, arrow, None);
 }
 

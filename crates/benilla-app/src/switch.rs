@@ -793,6 +793,7 @@ mod input {
                     outline: benilla_ui::script::Outline::None,
                     alpha_gradient: None,
                     spacing: 0.0,
+                    wrap: benilla_ui::script::TextWrap::default(),
                 },
                 crate::ui_text::TextSeat::Exact,
             );
