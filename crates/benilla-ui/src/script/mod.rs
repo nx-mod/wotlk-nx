@@ -29,23 +29,24 @@ macro_rules! drain_field {
     }};
 }
 
+/// A call a verb made where no host took it ([`calls::unlent`]): the client reports one made with
+/// nothing lent, and a fixture records it on `$model`.
+macro_rules! unlent {
+    ($model:expr, $call:expr $(,)?) => {{
+        #[cfg(any(test, feature = "fixtures"))]
+        $crate::script::calls::unlent(&mut *$model, $call);
+        #[cfg(not(any(test, feature = "fixtures")))]
+        $crate::script::calls::lost(&*$model, stringify!($call));
+    }};
+}
+
 /// `drain_field!`'s read: the field at its default, nothing to take.
 pub(crate) fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
 }
 
-/// Drain an `Option` field whose payload has no `PartialEq`.
-macro_rules! drain_option {
-    ($self:expr, $($field:ident).+) => {{
-        if $self.model_ref().$($field).+.is_none() {
-            None
-        } else {
-            $self.model_mut().$($field).+.take()
-        }
-    }};
-}
-
 /// Drain a set or map field into a `Vec`.
+#[cfg(any(test, feature = "fixtures"))]
 macro_rules! drain_set {
     ($self:expr, $($field:ident).+) => {{
         if $self.model_ref().$($field).+.is_empty() {
@@ -70,6 +71,7 @@ macro_rules! set_field {
 
 mod action;
 mod action_bar_toggles;
+mod action_slots;
 mod addon_message;
 mod arena_team;
 mod auction;
@@ -93,11 +95,10 @@ pub(crate) mod taint;
 mod tutorial;
 mod unit_menu;
 pub use chat_record::{ChatComplaint, ChatRecord};
-pub use level_grant::UnitRequest;
 pub use name_records::NameRecord;
 pub use unit_menu::{DifficultyState, ReferAFriendState};
 mod worldmap_arrow;
-// `camera_view`: the five camera views and `FlipCameraYaw`, as the reference's UI camera has them.
+// `camera_view`: the eight camera views and `FlipCameraYaw`, as the reference's UI camera has them.
 mod button;
 mod calendar;
 mod calls;
@@ -133,13 +134,14 @@ pub(crate) mod anim;
 mod client;
 mod clock;
 mod cvars;
+mod debug_verbs;
 mod dressup;
 mod duel;
 pub(crate) mod event;
 mod extract;
 mod follow;
 pub(crate) mod font;
-mod font_block;
+pub(crate) mod font_block;
 mod frame_enum;
 mod get_text;
 mod glue;
@@ -151,7 +153,7 @@ mod glue_realm;
 mod glue_select;
 mod glue_system;
 mod mirror_timer;
-pub use client::ClientOs;
+pub use client::{ClientOs, FrameTimes};
 pub use glue::{VmKind, GLUE_EVENTS};
 pub use glue_addons::GlueAddonList;
 pub use glue_core::{
@@ -169,6 +171,8 @@ pub use glue_realm::{
 pub use glue_select::{GlueCharacter, GlueScenePane, GlueSelectCells};
 pub use glue_system::{GlueBilling, GlueFileReader, ScanDll};
 pub use movieframe::{MovieHost, MovieTick};
+pub use net_stats::NetStats;
+pub use region::rotation_corners;
 mod gm_ticket;
 mod gossip;
 mod guild;
@@ -200,7 +204,8 @@ mod layout_cache;
 mod level_grant;
 mod lfg;
 pub(crate) mod live;
-pub use live::{read_live, LiveLoan, LiveState};
+pub mod world_loan;
+pub use live::{read_live, write_live, GlobalStrings, GuildCheckLive, LiveState, VerbSend};
 mod loot;
 mod loot_roll;
 mod lua51;
@@ -215,7 +220,9 @@ pub mod nameplate;
 pub(crate) mod quest_blob;
 mod quest_poi;
 mod quest_poi_frame;
-pub use nameplate::{PlateCast, PlateGeometry, PlateState};
+pub use nameplate::{
+    PlateCastSource, PlateCastSpell, PlateGeometry, PlateLevel, PlateState, PlateVisit,
+};
 mod macro_options;
 
 mod model;
@@ -239,6 +246,7 @@ mod party;
 mod pet;
 mod petition;
 mod pointer;
+pub use pointer::MinimapTrack;
 mod pvp;
 mod quest;
 mod quest_log;
@@ -258,6 +266,7 @@ pub(crate) mod slider;
 mod social;
 mod sound;
 mod spell_info;
+mod spell_predicates;
 mod spellbook;
 mod stable;
 pub(crate) mod statusbar;
@@ -265,6 +274,7 @@ mod stdlib;
 pub use stdlib::lua_message;
 mod summon;
 mod talent;
+mod talent_info;
 mod taxi;
 mod threat;
 mod tick;
@@ -278,10 +288,11 @@ mod totem;
 mod tracking;
 mod ui_errors;
 mod update_walk;
+pub use update_walk::{set_world_frame_step, WorldFrameStep};
 mod vehicle;
-pub use tooltip_unit::{skill_rung, skill_rung_suffix, TooltipTint};
+pub use tooltip_unit::{skill_rung, skill_rung_suffix, summon_title_line, TooltipTint};
 pub use tracking::{TownKind, TownType, TrackingSpell, TOWN_TYPES};
-pub use who_sort::{cmp_utf8i, contains_utf8i, starts_with_utf8i};
+pub use who_sort::{cmp_utf8i, contains_utf8i, sort_utf8i, starts_with_utf8i};
 mod trade;
 mod tradeskill;
 mod trainer;
@@ -295,7 +306,7 @@ mod worldstate;
 mod worn_display;
 mod zone_text;
 
-pub use action::{ActionSlot, ActionState, ActionUse};
+pub use action::{ActionIcon, ActionSlot, ActionState, ActionUse};
 pub use addon::AddOnInfo;
 pub use addon_enable::{EnableHash, EnableLists};
 pub use addon_message::{AddonDistribution, AddonSend};
@@ -304,34 +315,43 @@ pub use arena_team::{
     ArenaTeamSlotView,
 };
 pub use auction::{
-    AuctionBid, AuctionCategory, AuctionHighBidder, AuctionItemRow, AuctionListState, AuctionQuery,
-    AuctionStartRequest, AuctionState, AuctionSubCategory, BIDDER, LIST, OWNER, SORT_COLUMNS,
+    auction_default_criteria, auction_sort_order, AuctionCategory, AuctionHighBidder,
+    AuctionItemRow, AuctionListState, AuctionMultiSell, AuctionPacket, AuctionQuery,
+    AuctionSellStep, AuctionState, AuctionSubCategory, CarryRefusal, BIDDER, LIST, OWNER,
+    SORT_COLUMNS,
 };
-pub use aura::AuraState;
+pub use aura::{AuraFacts, AuraState, UnitAuraSlots};
 pub(crate) use backdrop::set_edge_blend as backdrop_set_edge_blend;
 pub use backdrop::{inset_atlas_bleed, pieces, Backdrop, BackdropPiece, Insets};
-pub use bank::BankState;
-pub use barber::{BarberHost, BarberIntent, BarberStyle};
+pub use barber::{BarberRead, BarberStyle};
 pub use battlefield_positions::{BattlefieldFlagLive, BattlefieldPositionLive};
 pub use battlefield_queue::{
     BattlefieldInstance, BattlefieldJoin, BattlefieldListPush, BattlefieldMgrRequest,
-    BattlefieldQueueSlot, BattlefieldRewardView, BattlegroundType, BattlemasterRow,
-    WorldPvpQueueView, INSTANCE_TYPE_ARENA, RANDOM_BATTLEGROUND,
+    BattlefieldQueueSlot, BattlefieldRequest, BattlefieldRewardView, BattlegroundType,
+    BattlemasterRow, WorldPvpQueueView, INSTANCE_TYPE_ARENA, RANDOM_BATTLEGROUND,
 };
 pub use battlefield_score::{
-    BattlefieldScoreRow, BattlefieldScores, BattlefieldStatColumn, BattlefieldTeamView, ScoreName,
+    BattlefieldScoreRow, BattlefieldScores, BattlefieldStatColumn, BattlefieldTeamView, ScoreBoard,
+    ScoreName,
 };
 pub use bind_confirm::PendingEquipAnswer;
-pub use calls::{CastAt, NearestMode, ScriptCall};
-pub use camera_view::{CameraViewRequest, CAMERA_VIEW_COUNT};
+pub use calendar::scrub as scrub_text;
+pub use calls::{
+    set_answer, set_apply, AnswerHost, ApplyCall, BagRequest, BugReportUi, CastAt,
+    GuildBankVerdict, HostAnswer, HostAsk, ItemPick, LootVerb, MinimapTrackAsk, NearestMode,
+    ScriptCall, VerbPress,
+};
+pub use camera_view::{
+    CameraViewRequest, CAMERA_USER_VIEW_MAX, CAMERA_USER_VIEW_MIN, CAMERA_VIEW_COUNT,
+};
 pub use channel::{ChannelCommand, ZoneChannelRow};
-pub use channel_pane::ChannelSlotInfo;
+pub use channel_pane::{ChannelPane, ChannelSlotInfo};
 pub use char_stats::{
     weapon_subclass_skill, BankBagSlots, InvSlotView, InventorySlots, PaperDollSlotInfo,
     UnitCombatStats, BANK_BAG_SLOT_COUNT, INVENTORY_SLOT_COUNT, SKILL_DEFENSE, SKILL_UNARMED,
 };
 pub use chat_misc::{EmoteRequest, EmoteTarget};
-pub use chat_send::ChatSend;
+pub use chat_send::{chat_escapes_valid, ChatSend};
 pub use chat_types::{default_chat_color, ChatTypeColor};
 pub use chat_window::{
     frame_point_index, frame_point_name, message_group_index, ChatWindowLook,
@@ -343,9 +363,9 @@ pub use combat_log::{
     CombatLogUnit, Damage, Drain, Heal, Miss, MissType, OBJECT_NONE, RETENTION_CVAR,
 };
 pub use container::{
-    BagAutoStore, ContainerMove, ContainerSlot, ContainerState, EnchantConditionTest,
+    BagAutoStore, ContainerMove, ContainerSlot, ContainerState, CursorWrite, EnchantConditionTest,
     EnchantConditionView, EnchantRequirementView, EnchantView, PendingWrap, PetitionSlotView,
-    RandomPropertyView, UiCursorMode,
+    RandomPropertyView, SwapGate, UiCursorMode,
 };
 pub use cursor::item_lock_args;
 pub use cursor::money::coin_icon;
@@ -363,48 +383,53 @@ pub use death::DeathAction;
 pub use dressup::DressUpIntent;
 pub use duel::DuelRequest;
 pub use follow::FollowRequest;
-pub use gm_ticket::{GmTicketIntent, SurveySubmission, SurveyTables};
-pub use gossip::{GossipMenu, GossipOptionView, GossipQuestRow};
+pub use gm_ticket::{GmTicketIntent, SurveyAnswers, SurveySubmission, SurveyTables};
+pub use gossip::{GossipOptionView, GossipQuestRow, GossipRead};
 pub use guild::{
-    GuildEventView, GuildMemberInfo, GuildRankEdit, GuildRankInfo, GuildRequest, GuildState,
-    LastOnline, UnitGuild, MAX_RANKS, MIN_RANKS, RANK_RIGHT_BITS,
+    last_online, GuildCounts, GuildEventRow, GuildMember, GuildPlayer, GuildRank, GuildRankEdit,
+    GuildRequest, GuildState, LastOnline, UnitGuild, BANK_TABS as GUILD_RANK_BANK_TABS, MAX_RANKS,
+    MIN_RANKS, RANK_RIGHT_BITS, RANK_SLOTS as GUILD_RANK_SLOTS,
 };
+pub use guild::{new_line_cut, truncate_new_lines};
 pub use guild_bank::{
     GuildBankLogView, GuildBankRequest, GuildBankSlotView, GuildBankTabView, GuildBankView,
     GUILD_BANK_MONEY_LOG, GUILD_BANK_TABS, GUILD_BANK_TAB_SLOTS,
 };
 pub use input_verbs::{BindingInput, FiredInput, HeldInput};
 pub use item_link::{item_hyperlink, ItemLinkFields};
-pub use macro_options::{EquippedForMacros, EquippedRow, OptionState};
+pub use macro_options::{EquippedRow, PlayerTest};
 pub use mirror_timer::{MirrorTimer, MIRROR_TIMER_TOKENS};
 pub use modelframe::ModelPaneFrame;
 pub use petition::{
-    petition_type_name, validate_guild_name, ArenaBannerChoice, PetitionButtonItem,
-    PetitionRecordView, PetitionRequest, PetitionState, PetitionVendorItem, PetitionVendorState,
+    petition_type_name, validate_guild_name, ArenaBannerChoice, PetitionArg, PetitionButtonItem,
+    PetitionOutcome, PetitionRecordView, PetitionRequest, PetitionState, PetitionStep,
+    PetitionVendorItem, PetitionVendorState, GUILD_REGISTRAR_CLOSED_EVENT,
+    PETITION_VENDOR_CLOSED_EVENT,
 };
-pub use tabard::{
-    emblem_mask_path, TabardHost, TabardIntent, EMBLEM_MASK_TOKEN, TABARD_COUNTS,
-    TABARD_CREATION_COST,
+pub use quest_log::QuestRequest;
+pub use tabard::{emblem_mask_path, EMBLEM_MASK_TOKEN, TABARD_COUNTS, TABARD_CREATION_COST};
+pub use tooltip_quest::{
+    QuestRecord, QuestTooltipRead, QuestTooltipView, TrackedQuest, TrackedQuests,
 };
-pub use tooltip_quest::QuestTooltipView;
 pub use unit_cast::UnitCast;
 pub use video_pairs::VIDEO_PAIR_CVARS;
 pub use worldmap_arrow::ARROW_MODEL;
 
 pub use achievement::{
-    achievement_hyperlink, decode_tracked, encode_tracked, AchievementBook, AchievementCategoryRow,
-    AchievementCriteriaRow, AchievementDb, AchievementRow, AchievementUpdate, CriteriaWire,
-    WowDate,
+    achievement_hyperlink, decode_tracked, encode_tracked, handle_achievement_packet,
+    upgrade_tracked, AchievementBook, AchievementCategoryRow, AchievementCriteriaRow,
+    AchievementDb, AchievementEvent, AchievementHost, AchievementRow, AchievementUpdate,
+    CriteriaWire, WowDate,
 };
 pub use calendar::{
     date_time_text, CalendarCatalogView, CalendarCommandResultView, CalendarEventRowView,
-    CalendarEventUpdateView, CalendarEventView, CalendarHolidayRowView, CalendarHolidayView,
-    CalendarInviteAddedView, CalendarInviteAlertView, CalendarInviteRefView, CalendarInviteeView,
-    CalendarLockoutView, CalendarModel, CalendarName, CalendarNewInviteView, CalendarPlayerView,
-    CalendarRequest, CalendarResetView, CalendarSnapshotView, CalendarStatusView, CalendarWire,
-    WowTime,
+    CalendarEventUpdateView, CalendarEventView, CalendarFacts, CalendarHolidayRowView,
+    CalendarHolidayView, CalendarInviteAddedView, CalendarInviteAlertView, CalendarInviteRefView,
+    CalendarInviteeView, CalendarLockoutView, CalendarModel, CalendarName, CalendarNewInviteView,
+    CalendarPlayerView, CalendarRequest, CalendarResetView, CalendarSnapshotView,
+    CalendarStatusView, CalendarWire, WowTime,
 };
-pub use companion::{CompanionIntent, CompanionState, CompanionType, CompanionView};
+pub use companion::{CompanionState, CompanionType, CompanionView};
 pub use currency::{
     CurrencyCatalogView, CurrencyCategoryView, CurrencyFolds, CurrencyHoldings, CurrencyTypeView,
 };
@@ -416,15 +441,19 @@ pub use glyph::{
     GLYPH_FAILED_INVALID, GLYPH_FAILED_LOCKED, GLYPH_FAILED_UNIQUE, NUM_GLYPH_SOCKETS,
 };
 pub use inspect::{InspectView, UnitReach};
-pub use instance::InstanceLock;
+pub use instance::{InstanceLock, MapRecordView};
 pub use item_scaling::{ScalingDistributionView, ScalingTables, ScalingValuesView};
 pub use item_stats::equip_loc_token;
 pub use item_stats::{
     item_usable, item_use_refusal, EnchantEffectView, EnchantRowView, GemView, ItemLimitView,
-    ItemSetMember, ItemSetView, ItemSpellView, ItemTemplateView, PlayerReqState, RandomSuffixView,
+    ItemRecordWait, ItemSetMember, ItemSetView, ItemSpellView, ItemTables, ItemTemplateView,
+    PlayerFields, PlayerReqState, RandPropPointsView, RandomSuffixView, ReqFields,
 };
-pub use item_text::ItemTextState;
+pub use item_text::ItemTextRead;
 pub use layout_cache::PlacedFrame;
+pub use lfg::{
+    lfg_teleport_denied_lines, open_from_gossip, Catalog as LfgTables, LfgModel, LfgStep, LfgSteps,
+};
 pub use lfg::{
     EncounterView, LfgBootView, LfgCatalogView, LfgCompletionRewardView, LfgDungeonRewardView,
     LfgDungeonView, LfgExpansionView, LfgGroupView, LfgLine, LfgMemberLocksView, LfgName,
@@ -435,93 +464,115 @@ pub use lfg::{
 pub use loot::{LootRow, LootState, LOOT_PORTRAIT_UNIT};
 pub use loot_roll::{LootRollEntry, LootRollsState};
 pub use macros::{
-    MacroBinding, MacroState, MacroView, MAX_ACCOUNT_MACROS, MAX_MACRO_BODY, MAX_MACRO_INDEX,
-    MAX_MACRO_NAME,
+    MacroBinding, MacroChange, MacroState, MacroTooltip, MacroView, MAX_ACCOUNT_MACROS,
+    MAX_MACRO_BODY, MAX_MACRO_INDEX, MAX_MACRO_NAME,
 };
 pub use mail::{
-    MailAttachmentView, MailCommand, MailInboxRow, MailInvoice, MailSendRequest, MailState,
-    PackageView, StationeryView, MAIL_ATTACHMENT_SLOTS, MAIL_SEND_SLOTS, STATIONERY_GM,
+    MailAttachmentView, MailComplaint, MailInboxRow, MailInvoice, MailPacket, MailRead,
+    MailSendRequest, MailState, PackageView, StationeryView, MAIL_ATTACHMENT_SLOTS,
+    MAIL_SEND_SLOTS, STATIONERY_GM,
 };
 pub use measure::TextMeasure;
 pub use merchant::{
-    CostItem, ExtendedCost, ItemStatsHead, MerchantItem, MerchantState, RepairCosts,
+    CostItem, ExtendedCost, ItemStatsHead, MerchantAct, MerchantItem, MerchantList,
+    MerchantOutcome, MerchantState, PurchaseGroup, RepairAt, RepairCosts,
 };
 pub(crate) use minimap::apply_model_attrs as apply_minimap_model_attrs;
 pub use model::{FontProbe, MacroIconSource, TextureProbe, TextureSizeProbe};
 pub(crate) use model::{Model, ModelCell};
-pub use multicast::MultiCastView;
-pub use party::{PartyMemberInfo, PartyRequest, PartyState, RaidMemberInfo, SavedInstanceInfo};
-pub use pet::{PetActionView, PetStats, PossessView};
+pub use party::{
+    GroupCells, GroupMembership, LootMaster, PartyLoot, PartyMemberInfo, PartyRequest, PartyState,
+    RaidMemberInfo, SavedInstanceInfo,
+};
+pub use pet::{
+    run_pet_menu, PetActionView, PetBarLive, PetLatch, PetMenuCall, PetMenuOutcome, PetMenuVerb,
+    PetStats, PossessView, PET_DISMISS_MS,
+};
 pub use pvp::{
-    pvp_name_global_keys, HonorState, InspectArenaTeamWords, InspectHonorData, RankTitle,
-    PLAYER_FLAGS_PVP_TIMER,
+    HonorState, InspectArenaTeamWords, InspectHonorData, RankTitle, PLAYER_FLAGS_PVP_TIMER,
 };
 pub use quest::{
-    QuestAction, QuestItemView, QuestPanel, QuestRewardExtras, QuestRewardSpell, QuestSelect,
-    QuestState,
+    QuestActOutcome, QuestAction, QuestItemRecord, QuestItemView, QuestPanel, QuestRewardExtras,
+    QuestRewardSpell, QuestSelect, QuestSend, QuestState,
 };
 pub use quest_log::{
-    fold_quest_log, QuestLogDetail, QuestLogEntryView, QuestLogObjectiveView, QuestLogState,
+    carry_collapse_filter, fold_quest_log, remap_selection, QuestLogDetail, QuestLogEntryView,
+    QuestLogObjectiveView, QuestLogPlan, QuestLogRow, QuestLogState,
 };
 pub use quest_poi::QuestPoiLines;
-pub use quest_watch::{QuestPoiRegion, QuestPoiView, QuestSpecialItemView};
+pub use quest_watch::{quest_difficulty_color, QuestPoiRegion, QuestPoiView, QuestSpecialItemView};
 pub(crate) use region::{apply_font_parts, implicit_creation_anchor_lua, store_text};
-pub use reputation::{FactionEntry, ReputationSend, ReputationState};
-pub use rune::{RuneEvent, RuneState, MAX_RUNES, RUNE_KINDS};
+pub use reputation::{
+    FactionEntry, FactionFlag, FactionList, FactionTable, ReputationSend, StaticFactions,
+};
+pub use rune::{RuneEvent, RuneRegen, RuneState, MAX_RUNES, RUNE_KINDS};
 pub use session::SessionRequest;
 pub use shapeshift::ShapeshiftFormView;
 pub(crate) use simplehtml::{
     apply_element_font_parts as apply_simplehtml_font_parts,
     element_of_xml_tag as simplehtml_element_of_xml_tag,
 };
-pub use skills::{SkillEntry, SkillRequest, SkillsState};
-pub use social::{FriendInfo, SocialRequest, SocialState, WhoInfo, WhoRecords};
+pub use skills::{SkillEntry, SkillList, SkillLive, SkillRequest, SkillsState};
+pub use social::{
+    friend_flag, truncate_bytes, FriendInfo, SocialList, SocialRequest, SocialState, WhoInfo,
+    WhoRecords,
+};
 pub use sound::{MusicRequest, SoundRequest};
 pub use spell_info::{SpellInfo, SpellInfoSource, SpellStatEffect, SpellStatEffects};
 pub use spellbook::{
-    resolve_spell_by_name, PetBookState, SpellBookState, SpellSlotView, SpellTabView,
+    resolve_spell_by_name, resolve_spell_by_name_with_pet, PetBookState, PlayerBook,
+    SpellBookState, SpellSlotView, SpellTabView, SpellTargetingLive,
 };
-pub use stable::{StableIntent, StablePetSlot, StableState, NUM_STABLE_SLOTS};
-pub use talent::{
-    TalentGroupView, TalentPrereqView, TalentRankView, TalentTabView, TalentUiState, TalentView,
+pub use stable::{
+    StableCallback, StableFamily, StableIntent, StableList, StableRow, NUM_STABLE_SLOTS,
 };
-pub use taxi::{TaxiNodeType, TaxiUiNode, TaxiUiState};
-pub use threat::{ThreatEntry, ThreatList, ThreatReading, ThreatView};
+pub use taint::{TaintLogEvent, TaintLogKind};
+pub use talent::{TalentPrereqView, TalentRankView, TalentTabView, TalentView};
+pub use talent_info::{
+    GroupTab, PreviewLearn, TalentGroup, TalentInfo, TalentItem, TalentPacket, TalentPacketGroup,
+    TalentPages, TalentSide,
+};
+pub use taxi::{TaxiAct, TaxiNodeType, TaxiOutcome, TaxiUiNode, TaxiUiState};
+pub use threat::{max_threat_level, ThreatEntry, ThreatList, ThreatReading, ThreatView};
 pub use title::{chosen_title_name, title_row, PlayerTitles, TitleRow};
 pub use tooltip_spell::SpellTooltipView;
-pub use totem::{TotemSlots, TotemView, MAX_TOTEM_SLOTS};
-pub use trade::{TradeSideState, TradeSlotItem, TradeState, TRADE_SLOTS};
-pub use tradeskill::{
-    TradeSkillDifficulty, TradeSkillGroup, TradeSkillReagent, TradeSkillRecipe, TradeSkillState,
+pub use totem::{TotemView, MAX_TOTEM_SLOTS};
+pub use trade::{
+    TradeCells, TradeItemFacts, TradeItemSend, TradeRequest, TradeTargetItem, TRADE_SLOTS,
 };
+pub use tradeskill::{
+    TradeSkillDifficulty, TradeSkillGroup, TradeSkillLineView, TradeSkillList,
+    TradeSkillReagentView, TradeSkillRecipeView, TradeSkillRow,
+};
+#[cfg(any(test, feature = "fixtures"))]
+pub use tradeskill::{TradeSkillReagent, TradeSkillRecipe, TradeSkillState};
 pub use trainer::{
-    TrainerAbilityReq, TrainerGroup, TrainerService, TrainerServiceCategory, TrainerSkillReq,
-    TrainerState, TrainerTooltip,
+    trainer_type_filter, TrainerAbilityReq, TrainerGroup, TrainerService, TrainerServiceCategory,
+    TrainerServiceLive, TrainerSkillReq, TrainerState, TrainerTooltip, TrainerWindow,
 };
 pub use types::{
     BlendMode, EditAction, EditBoxAdvanceRequest, EditBoxTextUi, EditOutcome, EditUnit,
     ExtractedQuad, FontObject, FontShadow, Gradient, JustifyH, JustifyV, LineMeasureRequest,
-    MeasureRequest, Outline, QuadContent, ScriptValue, TexCoords,
+    MeasureRequest, Outline, QuadContent, ScriptValue, TexCoords, TextWrap,
 };
 pub(crate) use types::{FontExplicit, MeasuredText, RegionData};
 pub use unit::{
-    grey_band, level_reads_unknown, parse_unit_token, power_token, unit_is_grey, PlayerRecord,
-    SelectionRequest, UnitBase, UnitGuids, UnitState, UnitTokenParse,
+    grey_band, level_reads_unknown, parse_unit_token, power_token, split_name, unit_is_grey,
+    unknownobject, ComboBank, ComboBanks, Hop, Hops, HostBases, PlayerRecord, SelectionRequest,
+    UnitBase, UnitCounts, UnitGuids, UnitState, UnitTokenParse, PET_OF_ANYONE,
 };
 pub use vehicle::{
-    AimRec, AimUnit, PowerDisplayView, VehicleIndicatorView, VehicleRequest, VehicleSeatView,
-    VehicleTree, VehicleUnitView, VehicleView, VirtualSeat,
+    AimRec, AimUnit, PowerDisplayView, VehicleIndicatorView, VehicleRead, VehicleRequest,
+    VehicleSeatView, VehicleTree, VehicleUnitView, VehicleView, VirtualSeat,
 };
 pub use weapon_enchant::WeaponEnchant;
 pub use who_sort::{WhoSortChain, WhoSortKey};
 pub use worldmap::{
     WorldMapCatalog, WorldMapChunkView, WorldMapContinentView, WorldMapDungeonView,
-    WorldMapExploreGate, WorldMapFeed, WorldMapOverlayView, WorldMapPlayer, WorldMapPoiView,
-    WorldMapPoint, WorldMapSelection, WorldMapSheet, WorldMapState, WorldMapTransformView,
-    WorldMapZoneView,
+    WorldMapExploreGate, WorldMapOverlayView, WorldMapPlayer, WorldMapPoiView, WorldMapPoint,
+    WorldMapSelection, WorldMapSheet, WorldMapState, WorldMapTransformView, WorldMapZoneView,
 };
 pub use worldstate::WorldStateUiView;
-pub use worn_display::WornDisplay;
 pub use zone_text::ZoneTexts;
 
 use mlua::Lua;
@@ -821,6 +872,13 @@ pub struct UiScript {
     session: u64,
 }
 
+/// The host's counters, kept in the VM so [`UiScript::in_call`] builds the same host from `&Lua`.
+#[derive(Clone)]
+pub(crate) struct HostIds {
+    instructions: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    session: u64,
+}
+
 /// Hands out [`UiScript::session`] ids: process-global and monotone, so an id is never reused.
 static NEXT_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -833,31 +891,114 @@ pub const INSTRUCTION_HOOK_STEP: u32 = 1_000_000;
 /// The host's mutable borrow of the model: [`ModelCell`] through mlua's app-data borrow. Under
 /// `WOW_UI_EPOCH=1` the borrow's end charges its caller what the count moved.
 pub(crate) struct ModelGuard<'a> {
-    inner: mlua::AppDataRefMut<'a, ModelCell>,
+    lua: &'a mlua::Lua,
+    /// `None` only inside [`ModelGuard::raise`], while the listeners run.
+    inner: Option<mlua::AppDataRefMut<'a, ModelCell>>,
     at: u64,
     who: (&'static str, u32),
+}
+
+impl<'a> ModelGuard<'a> {
+    fn borrow(lua: &'a mlua::Lua, who: &std::panic::Location<'static>) -> Self {
+        let inner = lua.app_data_mut::<ModelCell>().expect("model app_data set");
+        let at = inner.epoch();
+        ModelGuard {
+            lua,
+            inner: Some(inner),
+            at,
+            who: (who.file(), who.line()),
+        }
+    }
+
+    /// Charge the caller what the count moved under this borrow; nothing while a raise that unwound holds none.
+    fn charge(&mut self) {
+        if !epoch_trace::enabled() {
+            return;
+        }
+        if let Some(now) = self.inner.as_ref().map(|inner| inner.epoch()) {
+            if now > self.at {
+                epoch_trace::note_host(self.who, now - self.at);
+            }
+        }
+    }
+
+    /// Signal `event` at this step, as the event signal (`0x81b530`) runs its listeners inside the caller: the borrow is released for them and taken back, so they read every write made so far and the code after reads theirs.
+    pub(crate) fn raise(&mut self, event: &str, args: Vec<ScriptValue>) {
+        self.charge();
+        self.inner = None;
+        tick::fire_event_into(self.lua, event, args);
+        let inner = self
+            .lua
+            .app_data_mut::<ModelCell>()
+            .expect("model app_data set");
+        self.at = inner.epoch();
+        self.inner = Some(inner);
+    }
+
+    /// Make `call` at this step, applied before this returns where the host's state is lent ([`calls::make`]); the borrow is released for it and taken back.
+    pub(crate) fn call(&mut self, call: ScriptCall) {
+        self.released(|lua| calls::make(lua, call));
+    }
+
+    /// Play `sound` at this step ([`sound::play`]), the borrow released for it and taken back.
+    pub(crate) fn play(&mut self, sound: SoundRequest) {
+        self.released(|lua| sound::play(lua, sound));
+    }
+
+    /// Ask the host at this step ([`calls::ask_host`]), the borrow released for it and taken back.
+    pub(crate) fn ask(&mut self, ask: &HostAsk) -> Option<HostAnswer> {
+        self.released(|lua| calls::ask_host(lua, ask))
+    }
+
+    /// The message display at this step (`0x5216f0`), the borrow released for its listeners and taken back.
+    pub(crate) fn show(&mut self, key: &'static str) {
+        self.released(|lua| ui_errors::show_now(lua, key));
+    }
+
+    /// Run `f` with the model's borrow released, then take it back.
+    fn released<R>(&mut self, f: impl FnOnce(&'a mlua::Lua) -> R) -> R {
+        self.charge();
+        self.inner = None;
+        let out = f(self.lua);
+        let inner = self
+            .lua
+            .app_data_mut::<ModelCell>()
+            .expect("model app_data set");
+        self.at = inner.epoch();
+        self.inner = Some(inner);
+        out
+    }
 }
 
 impl std::ops::Deref for ModelGuard<'_> {
     type Target = ModelCell;
     fn deref(&self) -> &ModelCell {
-        &self.inner
+        self.inner.as_ref().expect("the model is borrowed")
     }
 }
 
 impl std::ops::DerefMut for ModelGuard<'_> {
     fn deref_mut(&mut self) -> &mut ModelCell {
-        &mut self.inner
+        self.inner.as_mut().expect("the model is borrowed")
     }
 }
 
 impl Drop for ModelGuard<'_> {
     fn drop(&mut self) {
-        if epoch_trace::enabled() {
-            let now = self.inner.epoch();
-            if now > self.at {
-                epoch_trace::note_host(self.who, now - self.at);
-            }
+        self.charge();
+        // A CVar write made under this borrow reaches the engine table as it ends, inside the
+        // call that made it, as 12340's one table takes it in the set (`0x7668c0`); with no
+        // `World` lent no host takes it, as any verb's call, and nothing waits for a later borrow.
+        let Some(model) = self.inner.as_mut() else {
+            return;
+        };
+        if model.cvar_writes.is_empty() || std::thread::panicking() {
+            return;
+        }
+        let writes = std::mem::take(&mut model.cvar_writes);
+        self.inner = None;
+        for (name, value) in writes {
+            calls::make(self.lua, ScriptCall::CvarSet { name, value });
         }
     }
 }
@@ -865,14 +1006,7 @@ impl Drop for ModelGuard<'_> {
 /// [`ModelGuard`] for a caller holding `&Lua` (a binding): the model's mutable borrow.
 #[track_caller]
 pub(crate) fn model_mut_of(lua: &mlua::Lua) -> ModelGuard<'_> {
-    let inner = lua.app_data_mut::<ModelCell>().expect("model app_data set");
-    let at = inner.epoch();
-    let l = std::panic::Location::caller();
-    ModelGuard {
-        inner,
-        at,
-        who: (l.file(), l.line()),
-    }
+    ModelGuard::borrow(lua, std::panic::Location::caller())
 }
 
 /// `WOW_UI_EPOCH=1`: who moves the model's mutation count ([`ModelCell`]) every frame. Host
@@ -1228,6 +1362,8 @@ fn install_in_game(lua: &Lua) -> mlua::Result<()> {
     worldmap::install(lua)?;
     worldstate::install(lua)?;
     net_stats::install(lua)?;
+    debug_verbs::install(lua)?;
+    spell_predicates::install(lua)?;
     Ok(())
 }
 
@@ -1261,10 +1397,16 @@ impl UiScript {
     }
 
     fn host(lua: Lua) -> UiScript {
-        UiScript {
-            lua,
+        item_stats::clear_fixture_player();
+        let ids = HostIds {
             instructions: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             session: NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        };
+        lua.set_app_data(ids.clone());
+        UiScript {
+            lua,
+            instructions: ids.instructions,
+            session: ids.session,
         }
     }
 
@@ -1368,70 +1510,23 @@ impl UiScript {
 
     /// Push the modifier state behind `IsShiftKeyDown`/`IsControlKeyDown`/`IsAltKeyDown`; the app
     /// calls it before the frame's mouse events, so a click handler reads the state of its click.
+    /// With no side known, a held modifier reads as its left key.
     pub fn set_modifiers(&mut self, shift: bool, ctrl: bool, alt: bool) {
-        if self.model_ref().modifiers == (shift, ctrl, alt) {
+        let keys = u8::from(shift) | u8::from(ctrl) << 2 | u8::from(alt) << 4;
+        self.set_modifier_keys(keys);
+    }
+
+    /// Push the six modifier keys by side, as [`Model::modifier_keys`] lays them out (left shift
+    /// `0x1`, right shift `0x2`, left control `0x4`, right control `0x8`, left alt `0x10`, right
+    /// alt `0x20`); `IsShiftKeyDown` and its siblings read either side.
+    pub fn set_modifier_keys(&mut self, keys: u8) {
+        let sides = (keys & 0x3 != 0, keys & 0xc != 0, keys & 0x30 != 0);
+        if self.model_ref().modifiers == sides && self.model_ref().modifier_keys == keys {
             return;
         }
         let mut model = self.model_mut();
-        model.modifiers = (shift, ctrl, alt);
-    }
-
-    /// Push the player's WMO-containment state onto every Minimap: it picks which persisted zoom
-    /// index `GetZoom`/`SetZoom` act on. Call it before the script tick, on each inside/outside
-    /// edge and whenever [`Self::minimap_widgets_created`] moves.
-    pub fn set_minimap_inside(&mut self, inside: bool) {
-        self.for_each_minimap(|m| m.inside = inside);
-    }
-
-    fn for_each_minimap(&mut self, mut f: impl FnMut(&mut crate::widget::MinimapState)) {
-        let mut model = self.model_mut();
-        for h in model.arena.minimap_kinds().to_vec() {
-            if let Some(frame) = model.arena.frame_mut(h) {
-                if let KindState::Minimap(m) = &mut frame.kind_state {
-                    f(m);
-                }
-            }
-        }
-    }
-
-    /// Push the player's facing (radians) onto every Minimap's player-arrow `Model`, every frame,
-    /// raw: the minimap's player-facing set copies it into the field `Model:SetFacing` writes, so
-    /// the arrow's `GetFacing()` reads it.
-    pub fn set_minimap_player_facing(&mut self, facing: f32) {
-        let mut model = self.model_mut();
-        let quiet = model.epoch();
-        let mut moved = false;
-        let arrows: Vec<crate::widget::FrameHandle> = model
-            .arena
-            .minimap_kinds()
-            .iter()
-            .filter_map(|&h| match model.arena.frame(h).map(|f| &f.kind_state) {
-                Some(KindState::Minimap(m)) => m.player_arrow,
-                _ => None,
-            })
-            .collect();
-        for h in arrows {
-            // The arrow draws in the minimap's overlay; its pane paints only if an addon anchors
-            // it, so a turn otherwise leaves the extract its paint path.
-            let paints = model.resolved.contains_key(&h);
-            if let Some(frame) = model.arena.frame_mut(h) {
-                if let KindState::Model(state) = &mut frame.kind_state {
-                    if state.facing != facing {
-                        state.facing = facing;
-                        moved |= paints;
-                    }
-                }
-            }
-        }
-        if !moved {
-            model.set_epoch(quiet);
-        }
-    }
-
-    /// `GetPlayerFacing`'s answer: the facing of what the camera follows, our body, a far-sight
-    /// subject or a vehicle; `None` while no camera exists, which reads 0. No extract reads it.
-    pub fn set_camera_target_facing(&mut self, facing: Option<f32>) {
-        self.model_ref().camera_facing.set(facing);
+        model.modifiers = sides;
+        model.modifier_keys = keys;
     }
 
     /// Run `GetTime()` on from the host's last clock set, on every read, as the reference's OS
@@ -1440,64 +1535,18 @@ impl UiScript {
         self.model_ref().clock_live.set(live);
     }
 
-    /// Turn `MinimapCompassTexture` to `radians` as the minimap frame's compass rotation
-    /// (`0x57d5b0`) does each frame: its corners only, written when the angle moves.
-    pub fn set_minimap_compass_rotation(&mut self, radians: f32) {
-        let Ok(mlua::Value::Table(t)) = self
-            .lua
-            .globals()
-            .get::<mlua::Value>("MinimapCompassTexture")
-        else {
-            return;
-        };
-        let Ok(rh) = region::region_handle_of(&self.lua, &t) else {
-            return;
-        };
-        let coords = Some(region::rotation_corners(radians, 0.5, 0.5));
-        let mut model = self.model_mut();
-        if model.region_data.get(&rh).map(|d| d.tex_coords) != Some(coords) {
-            model.region_data.entry(rh).or_default().tex_coords = coords;
-        }
+    /// Make this VM the client's: it lends its state into every call into Lua, so a verb or host
+    /// step that runs with nothing lent is lost, and `report` hears it in place of a fixture's
+    /// record ([`calls::unlent`]).
+    pub fn report_lost_verbs(&mut self, report: fn(&str)) {
+        self.model_mut().lost_verb = Some(report);
     }
 
-    /// Publish `Minimap:GetPingPosition()`'s offsets from the widget centre, as fractions of its
-    /// side (x right, y up); the app recomputes them from the ping's world point each frame.
-    pub fn set_minimap_ping(&mut self, ping: (f32, f32)) {
-        set_field!(self, minimap_ping, ping);
-    }
-
-    /// Drain a `Minimap:PingLocation(x, y)`: centre-relative offsets in UI units, x right, y up.
-    pub fn take_minimap_ping_request(&mut self) -> Option<(f32, f32)> {
-        drain_option!(self, minimap_ping_request)
-    }
-
-    /// `Minimap:SetMaskTexture`'s value from the first Minimap (the app draws one map), `None`
-    /// until one is set, while the app keeps [`crate::widget::MINIMAP_DEFAULT_MASK`].
-    pub fn minimap_mask_texture(&self) -> Option<String> {
-        let model = self.model_ref();
-        model.arena.minimap_kinds().iter().find_map(|&h| {
-            match model.arena.frame(h).map(|f| &f.kind_state) {
-                Some(KindState::Minimap(m)) => m.mask_texture.clone(),
-                _ => None,
-            }
-        })
-    }
-
-    /// Minimap widgets ever created in this VM: a move means a new one needs the containment state.
-    pub fn minimap_widgets_created(&self) -> u64 {
-        self.model_ref().arena.minimap_created()
-    }
-
-    /// Seed every Minimap's two zoom indices from the persisted CVars, as the client's reset path
-    /// does. Call it once, when the UI and the widget exist: from then on `Minimap:SetZoom` keeps
-    /// the CVar following the widget, and a repeated seed would fight the +/- buttons.
-    pub fn set_minimap_zoom(&mut self, zoom: u8, inside_zoom: u8) {
-        let top = crate::widget::MINIMAP_ZOOM_LEVELS - 1;
-        let (zoom, inside_zoom) = (zoom.min(top), inside_zoom.min(top));
-        self.for_each_minimap(|m| {
-            m.zoom = zoom;
-            m.inside_zoom = inside_zoom;
-        });
+    /// Seat a ping at the world point `point` for the pinger `guid`, as `MSG_MINIMAP_PING`'s
+    /// handler does (`0x6e36d6` runs the seat, `0x57eb80`): the point is stored and `MINIMAP_PING`
+    /// fires at once with the pinger's token, nothing without the player object.
+    pub fn minimap_seat_ping(&mut self, guid: u64, point: (f32, f32)) {
+        minimap::seat_ping(&self.lua, guid, point);
     }
 
     /// Load and run a text chunk; handler errors during events go to [`UiScript::errors`] instead.
@@ -1512,8 +1561,9 @@ impl UiScript {
         self.run_chunk_named(chunk, "(chunk)")
     }
 
-    /// Run a chunk under the name the 1.12 client gives it ([`addon_chunk_name`] for addon files).
+    /// Run a chunk under the name the reference gives it ([`addon_chunk_name`] for addon files).
     pub fn run_chunk_named(&self, chunk: &[u8], name: &str) -> mlua::Result<()> {
+        world_loan::assert_not_held();
         self.lua
             .load(crate::source::chunk(chunk))
             .set_name(name)
@@ -1521,24 +1571,53 @@ impl UiScript {
             .exec()
     }
 
+    /// Run an addon `.lua` chunk with the `(addon_name, addon_table)` varargs 12340 pushes before
+    /// `lua_pcall` (`0x818ed8..0x818efb`, table created per addon at `0x5f8200`).
+    pub fn run_chunk_named_with_addon(
+        &self,
+        chunk: &[u8],
+        name: &str,
+        addon_name: &str,
+        addon_table: &mlua::Table,
+    ) -> mlua::Result<()> {
+        world_loan::assert_not_held();
+        self.lua
+            .load(crate::source::chunk(chunk))
+            .set_name(name)
+            .set_mode(mlua::ChunkMode::Text)
+            .call::<()>((addon_name, addon_table.clone()))
+    }
+
     /// The script executor a Warden check binds (`0x819210`), called with no name and no taint:
     /// the chunk compiles as `?` and runs as secure code; a compile or run error goes to the error
     /// handler, never to the caller.
     pub fn execute_secure(&self, chunk: &str) {
+        world_loan::assert_not_held();
         let lua = &self.lua;
-        let run = taint::run_as(0, || {
+        let compiled = taint::run_as(0, || {
             lua.load(chunk)
                 .set_name("?")
                 .set_mode(mlua::ChunkMode::Text)
-                .exec()
+                .into_function()
         });
-        if let Err(e) = run {
-            model_mut_of(lua).record_lua_error(&e);
+        match compiled {
+            Ok(f) => {
+                let run = taint::run_as(0, || {
+                    stdlib::protected_call(lua, &f, mlua::MultiValue::new())
+                });
+                if let Err(e) = run {
+                    model_mut_of(lua).record_lua_error(&e);
+                }
+            }
+            Err(e) => {
+                model_mut_of(lua).record_script_error(e.to_string(), stdlib::lua_message(&e));
+            }
         }
     }
 
     /// Load and evaluate a Lua chunk, returning its result: for tests and one-shot queries.
     pub fn eval<T: mlua::FromLuaMulti>(&self, chunk: &str) -> mlua::Result<T> {
+        world_loan::assert_not_held();
         self.lua.load(chunk).set_mode(mlua::ChunkMode::Text).eval()
     }
 
@@ -1593,29 +1672,40 @@ impl UiScript {
         true
     }
 
-    /// Drain the chat lines queued since the last call (a probe's, a host `SlashCmdList` row's), for
-    /// the app to parse.
+    /// The submitted lines a fixture recorded where no host state was lent, in order.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn take_chat_input(&mut self) -> Vec<String> {
-        drain_field!(self, chat_input)
+        self.take_calls_where(|c| match c {
+            calls::ScriptCall::ChatLine(line) => Some(line.clone()),
+            _ => None,
+        })
     }
 
-    /// Queue a line as if typed into the chat EditBox and submitted, for probes (`WOW_PROBE_CHAT`).
+    /// Submit a line as if typed into the chat EditBox, for probes (`WOW_PROBE_CHAT`): the host
+    /// runs it inside this call over its lent state; with nothing lent it is a lost verb.
     pub fn push_chat_input(&mut self, line: String) {
-        self.model_mut().chat_input.push(line);
+        calls::make(&self.lua, calls::ScriptCall::ChatLine(line));
     }
 
     /// Replace the hyperlink spans `(frame, y-up rect, link, markup)` the app rasterized this
     /// frame; a release inside one fires `OnHyperlinkClick` on its frame ([`pointer`]).
+    ///
+    /// They are the conversion's output and the pointer's input alone, so the mutation count
+    /// stands ([`Self::visual_epoch`]): the frame after a full conversion can skip its walk.
     pub fn set_link_spans(&mut self, spans: Vec<(FrameHandle, Rect, String, String)>) {
-        let mut model = self.model_mut();
-        model.link_spans.clear();
-        for (fh, rect, link, markup) in spans {
-            model
-                .link_spans
-                .entry(fh)
-                .or_default()
-                .push((rect, link, markup));
+        let quiet = self.visual_epoch();
+        {
+            let mut model = self.model_mut();
+            model.link_spans.clear();
+            for (fh, rect, link, markup) in spans {
+                model
+                    .link_spans
+                    .entry(fh)
+                    .or_default()
+                    .push((rect, link, markup));
+            }
         }
+        self.restore_epoch(quiet);
     }
 
     /// The centre of the first hyperlink span whose link holds `text`, for a probe's click.
@@ -1646,7 +1736,7 @@ impl UiScript {
             .arena
             .frames_named(name)
             .find(|(_, f)| f.effective_visible)
-            .map(|(_, f)| f.effective_alpha)
+            .map(|(_, f)| f.effective_alpha())
     }
 
     /// Resolve and cache every frame's rect, which `GetWidth`/`GetHeight`/`extract` read, then fire
@@ -1772,21 +1862,21 @@ impl UiScript {
 
     // ── Input: the pointer leaving the window ────────────────────────────────────────────────────
 
-    /// The OS pointer left the window, so no release will be fed: clears [`Model::drag`], which
-    /// would start a drag on re-entry, and [`Model::mouse_down_on`], which would click the frame
-    /// it left. The app calls it where it fires the synthetic `OnLeave`.
+    /// The OS pointer left the window, so no release will be fed: clears every [`Model::drag`]
+    /// record, which would start a drag on re-entry, and [`Model::mouse_down_on`], which would
+    /// click the frame it left. The app calls it where it fires the synthetic `OnLeave`.
     pub fn pointer_left_window(&mut self) {
         // A started drag ends with `OnDragStop`, as the reference's release always ends it; dropped
         // silently, its `StopMovingOrSizing` never runs and the frame stays glued to the cursor.
         let abandoned = {
             let quiet = self.visual_epoch();
-            let abandoned = cursor::abandon_drag(&mut self.model_mut());
-            if abandoned.is_none() {
+            let abandoned = cursor::abandon_drags(&mut self.model_mut());
+            if abandoned.is_empty() {
                 self.restore_epoch(quiet);
             }
             abandoned
         };
-        if let Some(source) = abandoned {
+        for source in abandoned {
             self.fire_drag_stop(source);
         }
         // No release will be fed, so no button reads as held: a chat tab's drag poll then ends.
@@ -2044,51 +2134,16 @@ impl UiScript {
             .push(bare.to_string());
     }
 
-    /// Hand each queued script error to the Lua error handler, as the reference's catch closure
-    /// calls the one `seterrorhandler` holds, read from its slot and not through the
-    /// `geterrorhandler` global; FrameXML installs `_ERRORMESSAGE`, the ScriptErrors dialog
-    /// (`BasicControls.xml:16`). With none installed the error stays on the host channel,
-    /// [`UiScript::errors`], alone. A handler that raises is handed its own error, as the
-    /// reference's trampoline (`0x819730`) still sits in the pcall's error slot when it raises and
-    /// Lua 5.1 calls that slot again (`0x850830`); a chain that never settles ends at
-    /// [`ERROR_HANDLER_NESTING`] and is dropped unreported, as the reference's pcall pops its
-    /// `LUA_ERRERR`. Each caught error starts its own chain, so the next one still reaches the
-    /// handler. The call is [`stdlib::protected_call`]'s, so a raising handler costs no `_G`
-    /// search. `debuglocals` answers only inside it, as the in-handler flag (`0x819730`) gates it.
+    /// Hand each queued script error (from compile failures or other non-`protected_call` paths)
+    /// to the Lua error handler (`0x819730`); handler-call errors already ran synchronously inside
+    /// `xpcall` while their stack was live.
     pub fn dispatch_script_errors_to_handler(&mut self) {
         if self.model_ref().pending_error_dispatch.is_empty() {
             return;
         }
         let pending = drain_field!(self, pending_error_dispatch);
-        if pending.is_empty() {
-            return;
-        }
-        let Some(handler) = stdlib::error_handler(&self.lua) else {
-            return;
-        };
         for msg in pending {
-            let arg = match self.lua.create_string(&msg) {
-                Ok(s) => mlua::MultiValue::from_vec(vec![mlua::Value::String(s)]),
-                Err(e) => {
-                    self.push_error(e);
-                    break;
-                }
-            };
-            let in_handler = |on: bool| {
-                self.lua
-                    .set_named_registry_value(stdlib::REG_IN_ERROR_HANDLER, on)
-            };
-            let mut arg = arg;
-            for _ in 0..ERROR_HANDLER_NESTING {
-                let called = in_handler(true)
-                    .and_then(|()| stdlib::protected_call(&self.lua, &handler, arg));
-                let _ = in_handler(false);
-                let Err(e) = called else { break };
-                arg = match self.lua.create_string(stdlib::lua_message(&e)) {
-                    Ok(s) => mlua::MultiValue::from_vec(vec![mlua::Value::String(s)]),
-                    Err(_) => break,
-                };
-            }
+            stdlib::invoke_error_handler(&self.lua, &msg);
         }
     }
 
@@ -2118,17 +2173,7 @@ impl UiScript {
     /// A mutable borrow, which counts as a visual mutation ([`ModelCell`]).
     #[track_caller]
     fn model_mut(&self) -> ModelGuard<'_> {
-        let inner = self
-            .lua
-            .app_data_mut::<ModelCell>()
-            .expect("model app_data set");
-        let at = inner.epoch();
-        let l = std::panic::Location::caller();
-        ModelGuard {
-            inner,
-            at,
-            who: (l.file(), l.line()),
-        }
+        ModelGuard::borrow(&self.lua, std::panic::Location::caller())
     }
 
     /// The model's mutation count ([`ModelCell::epoch`]): a frame on which it stands where the
@@ -2144,8 +2189,8 @@ impl UiScript {
         }
     }
 
-    /// Put the mutation count back to `epoch` ([`ModelCell::set_epoch`]): the caller took a
-    /// mutable borrow since and changed nothing the extract reads.
+    /// Put the mutation count back to `epoch` under [`ModelCell::set_epoch`]'s rules: the caller
+    /// took a mutable borrow since and changed nothing the extract reads.
     fn restore_epoch(&self, epoch: u64) {
         self.model_mut().set_epoch(epoch);
     }

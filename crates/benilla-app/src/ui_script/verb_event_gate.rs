@@ -19,56 +19,11 @@ struct Pair {
 /// file matched as a path suffix: a feed reading the state the verb changed, or a helper on the
 /// verb's own path. Each row's comment names the trigger.
 const ELSEWHERE: &[(&str, &str, &str)] = &[
-    // The sell slot's diff (`auction_sell_item` moved), from the click, the right-click arm or
-    // the cancelled multi-sell's slot clear.
-    (
-        "ClickAuctionSellItemButton",
-        "NEW_AUCTION_UPDATE",
-        "benilla-app/src/ui_auction/mod.rs",
-    ),
+    // The right-click's auction arm fills the sell slot and signals in its call (`0x5d895c`).
     (
         "UseContainerItem",
         "NEW_AUCTION_UPDATE",
-        "benilla-app/src/ui_auction/mod.rs",
-    ),
-    (
-        "CancelSell",
-        "NEW_AUCTION_UPDATE",
-        "benilla-app/src/ui_auction/mod.rs",
-    ),
-    // The multi-sell runs in the app: its drain starts it and its feed fires the events.
-    (
-        "CancelSell",
-        "AUCTION_MULTISELL_FAILURE",
-        "benilla-app/src/ui_auction/mod.rs",
-    ),
-    (
-        "StartAuction",
-        "AUCTION_MULTISELL_START",
-        "benilla-app/src/ui_auction/mod.rs",
-    ),
-    // `keybinds.generation` moves; `sync_dispatch` re-derives the table and fires.
-    (
-        "SetBinding",
-        "UPDATE_BINDINGS",
-        "benilla-app/src/bindings.rs",
-    ),
-    // The trade drain applies the accept, the unaccept or the close to the session at once, and
-    // the trade feed fires on the change it reads.
-    (
-        "AcceptTrade",
-        "TRADE_ACCEPT_UPDATE",
-        "benilla-app/src/ui_trade/mod.rs",
-    ),
-    (
-        "CancelTradeAccept",
-        "TRADE_ACCEPT_UPDATE",
-        "benilla-app/src/ui_trade/mod.rs",
-    ),
-    (
-        "CloseTrade",
-        "TRADE_CLOSED",
-        "benilla-app/src/ui_trade/mod.rs",
+        "benilla-ui/src/script/auction.rs",
     ),
     // The direct RSVP (`direct_rsvp`) marks the action pending and signals it.
     (
@@ -80,17 +35,6 @@ const ELSEWHERE: &[(&str, &str, &str)] = &[
         "CalendarContextInviteDecline",
         "CALENDAR_ACTION_PENDING",
         "benilla-ui/src/script/calendar/engine.rs",
-    ),
-    // The close intent empties the window's snapshot; the feed fires on the open edge falling.
-    (
-        "CloseGuildRegistrar",
-        "GUILD_REGISTRAR_CLOSED",
-        "benilla-app/src/ui_petition/feed.rs",
-    ),
-    (
-        "ClosePetStables",
-        "PET_STABLE_CLOSED",
-        "benilla-app/src/ui_stable/mod.rs",
     ),
     // `pickup_item` puts the item on the cursor and queues the cursor's transition event.
     (
@@ -109,8 +53,8 @@ const ELSEWHERE: &[(&str, &str, &str)] = &[
         "UPDATE_CHAT_COLOR_NAME_BY_CLASS",
         "benilla-ui/src/script/chat_types.rs",
     ),
-    // Fired when the server's raid-target update lands, a round trip after the reference, which
-    // fires locally from the verb.
+    // Solo, the app's request fires it inside the call (`0x574bb8`); grouped, the server's update
+    // does (`0x57449b`).
     (
         "SetRaidTarget",
         "RAID_TARGET_UPDATE",
@@ -125,23 +69,13 @@ const ELSEWHERE: &[(&str, &str, &str)] = &[
 ];
 
 /// Pairs nothing fires on the verb's path, each with its reason.
-const GAP: &[(&str, &str, &str)] = &[
-    (
-        "CloseTrade",
-        "PLAYER_TRADE_MONEY",
-        "fired only when the trade did not complete, \
-         zeroing the cancelled offer under a frame TRADE_CLOSED \
-         hides; here `TradeSession::begin` resets the whole session at the next trade, so the \
-         next window opens at zero either way",
-    ),
-    (
-        "PetRename",
-        "PET_FORCE_NAME_DECLENSION",
-        "fired from the verb (`0x5d5670`) only when the client's locale declines names and the \
+const GAP: &[(&str, &str, &str)] = &[(
+    "PetRename",
+    "PET_FORCE_NAME_DECLENSION",
+    "fired from the verb (`0x5d5670`) only when the client's locale declines names and the \
          call carries fewer than five forms; benilla's name check declines no name, and the \
          server's refusal with its forms fires it from the app's pet feed",
-    ),
-];
+)];
 
 fn table() -> Vec<Pair> {
     let tsv = concat!(

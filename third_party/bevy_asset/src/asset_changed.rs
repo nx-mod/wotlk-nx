@@ -28,7 +28,7 @@ use tracing::error;
 /// Any additional uses of this resource should be carefully audited to ensure that they do not
 /// introduce any safety issues.
 #[derive(Resource)]
-pub(crate) struct AssetChanges<A: Asset> {
+pub struct AssetChanges<A: Asset> {
     change_ticks: HashMap<AssetId<A>, Tick>,
     last_change_tick: Tick,
 }

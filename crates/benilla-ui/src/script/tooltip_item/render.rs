@@ -8,8 +8,8 @@
 use mlua::{Lua, Table};
 
 use crate::script::item_verbs::FLAG_UNIQUE_EQUIPPED;
-use crate::script::tooltip::{append_line, duration_text, plural_template};
-use crate::script::ItemTemplateView;
+use crate::script::tooltip::{append_line, duration_text, plural_template, two_unit_text};
+use crate::script::{ItemTemplateView, ReqFields};
 use crate::strings::{fill, Arg};
 
 use super::names::*;
@@ -65,16 +65,19 @@ pub(super) struct ItemInstance {
     /// The requesting unit's level, which a scaling item shows when no link level does
     /// (`0x61e7bf`); 0 for a source whose requester is the player or no unit.
     pub requester_level: i32,
+    /// True for a carried/equipped item object, whose random-suffix points come from
+    /// `RandPropPoints.dbc` (`0x6298d0` -> `0x7089b0`), false for a link/block (`0x6298dd`).
+    pub is_object: bool,
 }
 
 /// The builder's p3, the requester guid, as far as the class 10 bind gate reads it: the gate
-/// compares it with the loot source `[0xbfa8d8]`, 0 with no loot open (`0x627efd`).
+/// compares it with the loot source `[0xbfa8d8]` (`0x627efd`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Requester {
     /// A unit or object that is never the loot source: the player, a merchant, a quest giver.
     #[default]
     Object,
-    /// A zero guid, which matches while no loot is open.
+    /// A zero guid: a tooltip built from an id or a link.
     Zero,
     /// The loot source itself, `SetLootItem`'s (`0x62e638`).
     LootSource,
@@ -83,12 +86,12 @@ pub(super) enum Requester {
 }
 
 impl Requester {
-    /// Whether the requester equals the loot source `loot_source`.
-    fn is_loot_source(self, loot_source: u64) -> bool {
+    /// Whether a token prints its bind line: for the loot source, and for a zero requester at any
+    /// time, where 12340's zero passes only while no loot is open (`0x627f02`, docs/DEVIATIONS.md).
+    fn passes_token_bind_gate(self) -> bool {
         match self {
             Self::Object | Self::Merchant { .. } => false,
-            Self::Zero => loot_source == 0,
-            Self::LootSource => true,
+            Self::Zero | Self::LootSource => true,
         }
     }
 }
@@ -104,7 +107,6 @@ pub(super) struct Scaled {
 impl Scaled {
     /// The rows of `v` at its shown level; `None` for an item that does not scale.
     pub(super) fn of(
-        model: &crate::script::Model,
         v: &ItemTemplateView,
         flags: BuilderFlags,
         inst: Option<&ItemInstance>,
@@ -112,19 +114,22 @@ impl Scaled {
         if v.scaling_value == 0 {
             return None;
         }
-        let tables = &model.scaling;
-        let level = crate::script::item_scaling::shown_level(
-            v,
-            tables,
-            flags.minimum_level,
-            inst.map_or(0, |i| i.link_level),
-            inst.map_or(0, |i| i.requester_level),
-            model.player_req.level as i32,
-        );
-        Some(Self {
-            level,
-            distribution: tables.distributions.get(&v.scaling_distribution).copied(),
-            values: tables.values_at(level).copied(),
+        let player = crate::script::item_stats::player_level() as i32;
+        crate::script::item_stats::with_item_tables(|t| {
+            let tables = &t.scaling;
+            let level = crate::script::item_scaling::shown_level(
+                v,
+                tables,
+                flags.minimum_level,
+                inst.map_or(0, |i| i.link_level),
+                inst.map_or(0, |i| i.requester_level),
+                player,
+            );
+            Some(Self {
+                level,
+                distribution: tables.distributions.get(&v.scaling_distribution).copied(),
+                values: tables.values_at(level).copied(),
+            })
         })
     }
 }
@@ -233,6 +238,9 @@ pub(super) struct BuilderFlags {
     /// an open vendor passes (`0x6318ec`).
     pub minimum_level: bool,
     pub requester: Requester,
+    /// The remaining cooldown in milliseconds (`[tooltip+0x47c]`), 0 for none or for a source that
+    /// is not a held item (`[tooltip+0x4c0]`).
+    pub cooldown_ms: u32,
 }
 
 /// Render one item into the tooltip's order, then run `OnTooltipSetItem` before the caller's show.
@@ -246,7 +254,7 @@ pub(super) fn render_view(
     let h = crate::script::object::frame_handle_of(lua, this)?;
     let scaled = {
         let mut model = crate::script::model_mut_of(lua);
-        let scaled = Scaled::of(&model, v, flags, inst);
+        let scaled = Scaled::of(v, flags, inst);
         if let Ok(t) = crate::script::tooltip::tip_mut(&mut model, h) {
             t.item_guid = inst.map_or(0, |i| i.guid);
             t.item_link = inst.map_or_else(Default::default, |i| i.link);
@@ -317,8 +325,8 @@ fn uniqueness_line(v: &ItemTemplateView) -> Option<(&'static str, Vec<Arg<'_>>)>
     ))
 }
 
-/// The lines. Not built: ITEM_COOLDOWN_TIME, ITEM_WRAPPED_BY and the `LOCKED_WITH_*` line under
-/// LOCKED.
+/// The lines. Not built: COOLDOWN_ON_LEAVE_COMBAT (`0x62cecb`), ITEM_WRAPPED_BY and the
+/// `LOCKED_WITH_*` line under LOCKED.
 fn render_lines(
     lua: &Lua,
     this: &Table,
@@ -340,6 +348,7 @@ fn render_lines(
         show_item_level,
         colorblind,
         rated,
+        purchase_group,
         player,
     ) = {
         let mut model = crate::script::model_mut_of(lua);
@@ -352,7 +361,8 @@ fn render_lines(
             .get("colorblindmode")
             .is_some_and(|c| crate::script::cvars::sstr_to_int(&c.value) != 0);
         // The known bits or a higher rank (`0x62b4a2`-`0x62b4ae`, `0x62b50d`-`0x62b51c`).
-        let knows = |id: u32| model.known_spells.known_or_higher(id);
+        let knows =
+            |id: u32| crate::script::read_live(|l| l.spell_known_or_higher(id)).unwrap_or(false);
         let known = v.required_spell != 0 && knows(v.required_spell);
         // The taught spell known to its learner, the player or the pet (`0x62b4a2`).
         let taught = v.taught.is_some_and(|(id, pet)| {
@@ -362,41 +372,51 @@ fn render_lines(
                 knows(id)
             }
         });
-        // The open merchant's first row of the item: its rating demand, bracket and the check
-        // (`0x62b5ec`..`0x62b676`), the bracket clamped to 0..=3.
-        let rated = match flags.requester {
-            Requester::Merchant { item_id } => model
-                .merchant
-                .as_ref()
-                .and_then(|m| m.items.iter().find(|r| r.item_id == item_id))
-                .and_then(|r| r.extended_cost.as_ref())
-                .filter(|c| c.required_rating > 0)
-                .map(|c| {
-                    let bracket = c.arena_bracket.clamp(0, 3);
-                    let met = crate::script::arena_team::rating_met(c.required_rating, bracket);
-                    (c.required_rating, bracket, met)
-                }),
-            _ => None,
+        // The open merchant's first row of the item: its rating demand, bracket and check
+        // (`0x62b5ec`..`0x62b676`, bracket clamped to 0..=3) and its purchase group (`0x62b727`).
+        let (rated, purchase_group) = match flags.requester {
+            Requester::Merchant { item_id } => {
+                match crate::script::merchant::first_vendor_row_of(&model, item_id)
+                    .and_then(|r| r.extended_cost)
+                {
+                    Some(c) => {
+                        let rated = (c.required_rating > 0).then(|| {
+                            let bracket = c.arena_bracket.clamp(0, 3);
+                            let met =
+                                crate::script::arena_team::rating_met(c.required_rating, bracket);
+                            (c.required_rating, bracket, met)
+                        });
+                        let group = c.purchase_group.map(|g| {
+                            let owned = g.item_ids.iter().any(|&id| {
+                                id != 0
+                                    && crate::script::item_search::held_count(
+                                        &model, id, true, false,
+                                    ) > 0
+                            });
+                            (g.name, owned)
+                        });
+                        (rated, group)
+                    }
+                    None => (None, None),
+                }
+            }
+            _ => (None, None),
         };
         // The player's PvP team and sex, which name a required honor rank (`0x6d6f00`).
         let player = model.unit("player").map(|u| (u.pvp_team, u.sex == 3));
-        // The set view (a miss records the ask) and the equipped ids the set block counts.
+        // The set view read at the call, its members' pending names waited on, and the equipped ids the set block counts.
         let set_view = (v.item_set != 0)
-            .then(|| {
-                let view = model.item_sets.get(&v.item_set).cloned();
-                if view.is_none() {
-                    model.item_set_asks.insert(v.item_set);
-                    super::note_set_miss(&mut model, v.item_set);
-                }
-                view
-            })
+            .then(|| crate::script::item_stats::item_set(lua, &model, v.item_set))
             .flatten();
+        for &id in set_view.iter().flat_map(|s| &s.pending) {
+            super::note_name_miss(&mut model, id);
+        }
         // The worn items' templates (slots 0..=18), which the set block counts by their own set id;
         // one still in flight is asked for and counts once it lands.
         let worn: Vec<WornPiece> = match &set_view {
             Some(_) => {
                 let ids: Vec<u32> = model
-                    .inventory_slots
+                    .worn_slots()
                     .iter()
                     .take(19)
                     .flatten()
@@ -404,25 +424,27 @@ fn render_lines(
                     .filter(|&id| id != 0)
                     .collect();
                 ids.into_iter()
-                    .filter_map(|id| match model.item_templates.get(&id) {
-                        Some(t) => Some(WornPiece {
-                            id,
-                            name: t.name.clone(),
-                            item_set: t.item_set,
-                            inventory_type: t.inventory_type,
-                        }),
-                        None => {
-                            model.item_stat_asks.insert(id);
-                            super::note_item_miss(&mut model, id);
-                            None
-                        }
-                    })
+                    .filter_map(
+                        |id| match crate::script::item_stats::item_record(&model, id) {
+                            Some(t) => Some(WornPiece {
+                                id,
+                                name: t.name,
+                                item_set: t.item_set,
+                                inventory_type: t.inventory_type,
+                            }),
+                            None => {
+                                crate::script::item_stats::ask_item_record(&mut model, id);
+                                super::note_item_miss(&mut model, id);
+                                None
+                            }
+                        },
+                    )
                     .collect()
             }
             None => Vec::new(),
         };
         (
-            model.player_req.clone(),
+            crate::script::item_stats::player_req(),
             known,
             taught,
             set_view,
@@ -430,6 +452,7 @@ fn render_lines(
             show_item_level,
             colorblind,
             rated,
+            purchase_group,
             player,
         )
     };
@@ -508,8 +531,7 @@ fn render_lines(
             keyed("ITEM_CONJURED", &[], WHITE, false)?;
         }
         let bound = inst.is_some_and(|i| i.already_bound);
-        let loot_source = crate::script::model_mut_of(lua).loot_source;
-        if let Some(key) = bind_key(v, bound, flags.requester.is_loot_source(loot_source)) {
+        if let Some(key) = bind_key(v, bound, flags.requester.passes_token_bind_gate()) {
             keyed(key, &[], WHITE, false)?;
         }
         if let Some((key, args)) = uniqueness_line(v) {
@@ -557,7 +579,7 @@ fn render_lines(
         };
         let mut left_red = false;
         let mut right_red = false;
-        if let Some(&mask) = req.proficiency.get(&v.class) {
+        if let Some(mask) = req.proficiency(v.class) {
             if mask & (1 << v.subclass) == 0 {
                 let alt_ok =
                     v.class == 2 && v.proficiency_alt.is_some_and(|a| mask & (1 << a) != 0);
@@ -568,7 +590,7 @@ fn render_lines(
                 } else {
                     // A scaling plate or mail piece reads as the armor a flagged class may wear
                     // until it learns the heavier kind, unred (`0x6288b7`..`0x628974`).
-                    match scaling_armor_alternate(v, rows, req.class_flags, mask) {
+                    match scaling_armor_alternate(v, rows, req.class_flags(), mask) {
                         Some(alt) => {
                             if let Some(name) = v.scaling_armor_names[alt as usize - 2].as_deref() {
                                 ty = Some(name);
@@ -579,7 +601,7 @@ fn render_lines(
                 }
             }
         }
-        if v.inventory_type == 22 && !req.can_dual_wield {
+        if v.inventory_type == 22 && !req.can_dual_wield() {
             left_red = true;
         }
         match (slot, ty) {
@@ -795,7 +817,7 @@ fn render_lines(
                 if let Some(bonus) = &v.socket_bonus_name {
                     keyed("ITEM_SOCKET_BONUS", &[Arg::S(bonus)], GRAY, false)?;
                 }
-                if v.random_property != 0 {
+                if v.random_property != 0 || v.random_suffix != 0 {
                     keyed("ITEM_RANDOM_ENCHANT", &[], GREEN, false)?;
                 }
             }
@@ -808,9 +830,8 @@ fn render_lines(
             if let Some(name) = v.gem.as_ref().and_then(|g| g.enchant_name.clone()) {
                 let skill_ok = v.required_skill == 0
                     || req
-                        .skills
-                        .get(&v.required_skill)
-                        .is_some_and(|&have| have >= v.required_skill_rank);
+                        .skill(v.required_skill)
+                        .is_some_and(|have| have >= v.required_skill_rank);
                 let color = if destroy_gem {
                     GRAY
                 } else {
@@ -827,7 +848,7 @@ fn render_lines(
                 }
             }
         }
-        if req.class_id == 11
+        if req.class_id() == 11
             && v.class == 2
             && matches!(v.inventory_type, 13 | 17 | 21 | 22)
             && v.delay_ms != 0
@@ -879,7 +900,8 @@ fn render_lines(
             .map(|&(id, n)| crate::locale::class_name(id).unwrap_or(n))
             .collect();
         if !list.is_empty() {
-            let ok = req.class_id > 0 && v.allowable_class & (1 << (req.class_id - 1)) != 0;
+            let class_id = req.class_id();
+            let ok = class_id > 0 && v.allowable_class & (1 << (class_id - 1)) != 0;
             keyed(
                 "ITEM_CLASSES_ALLOWED",
                 &[Arg::S(&list.join(", "))],
@@ -898,7 +920,8 @@ fn render_lines(
             .map(|&(id, n)| crate::locale::race_name(id).unwrap_or(n))
             .collect();
         if !list.is_empty() {
-            let ok = req.race_id > 0 && v.allowable_race & (1 << (req.race_id - 1)) != 0;
+            let race_id = req.race_id();
+            let ok = race_id > 0 && v.allowable_race & (1 << (race_id - 1)) != 0;
             keyed(
                 "ITEM_RACES_ALLOWED",
                 &[Arg::S(&list.join(", "))],
@@ -911,7 +934,7 @@ fn render_lines(
     // range (`0x6277f0`, `ITEM_LEVEL_RANGE_CURRENT`); otherwise only a required level above 1.
     if let (Some(d), Some(s)) = (rows.0, scaled) {
         let required = v.required_level as i32;
-        let level = req.level as i32;
+        let level = req.level() as i32;
         keyed(
             "ITEM_LEVEL_RANGE_CURRENT",
             &[
@@ -926,7 +949,7 @@ fn render_lines(
         keyed(
             "ITEM_MIN_LEVEL",
             &[Arg::D(v.required_level.into())],
-            req_color(req.level >= v.required_level),
+            req_color(req.level() >= v.required_level),
             false,
         )?;
     }
@@ -941,6 +964,7 @@ fn render_lines(
             known_spell,
             taught_known,
             rated,
+            purchase_group,
             player,
         };
         requirement_lines(&get, &keyed, &add, v, &req, facts)?;
@@ -1022,7 +1046,7 @@ fn render_lines(
             false,
         )?;
         let skill_met = set.required_skill == 0 || {
-            let have = req.skills.get(&set.required_skill).copied().unwrap_or(0);
+            let have = req.skill(set.required_skill).unwrap_or(0);
             have >= set.required_skill_rank
         };
         if let Some(skill) = &set.required_skill_name {
@@ -1054,6 +1078,12 @@ fn render_lines(
                 let args = [Arg::D(threshold.into()), Arg::S(text)];
                 keyed("ITEM_SET_BONUS_GRAY", &args, GRAY, true)?;
             }
+        }
+    }
+    // The remaining cooldown, white and unwrapped, after the set block (`0x62ce24`-`0x62ce82`).
+    if flags.cooldown_ms > 0 && !preview {
+        if let Some(line) = two_unit_text(flags.cooldown_ms, "ITEM_COOLDOWN_TIME", &get) {
+            add((line, WHITE))?;
         }
     }
     // p4's early return: compact falls through, lays out and returns, so nothing from the rest of
@@ -1130,6 +1160,7 @@ fn render_lines(
                 .enchants
                 .iter()
                 .any(|e| matches!(e.slot, 0 | 2 | 3 | 6));
+            crate::script::refund::ask_if_unrecorded(&model, inst.guid);
             let refund =
                 crate::script::refund::seconds_left(&model, inst.guid).filter(|_| !enchanted);
             let trade = inst
@@ -1169,6 +1200,8 @@ struct ReqFacts {
     taught_known: bool,
     /// The open merchant's rating demand, bracket and check.
     rated: Option<(u32, i32, bool)>,
+    /// The open merchant's purchase group name and whether the player owns any item in it.
+    purchase_group: Option<(String, bool)>,
     /// The player's PvP team and sex, which name a required honor rank.
     player: Option<(i8, bool)>,
 }
@@ -1179,17 +1212,18 @@ fn requirement_lines(
     keyed: &Keyed<'_>,
     add: &dyn Fn((String, [f32; 4])) -> mlua::Result<()>,
     v: &ItemTemplateView,
-    req: &crate::script::PlayerReqState,
+    req: &impl crate::script::ReqFields,
     facts: ReqFacts,
 ) -> mlua::Result<()> {
     let ReqFacts {
         known_spell,
         taught_known,
         rated,
+        purchase_group,
         player,
     } = facts;
     if v.required_skill != 0 {
-        let have = req.skills.get(&v.required_skill).copied();
+        let have = req.skill(v.required_skill);
         let color = req_color(have.is_some_and(|h| h >= v.required_skill_rank));
         // Flag `0x40000` prospects and `0x20000000` mills: their line only once the skill has a
         // value (`0x62b2a2`); every other item its skill line.
@@ -1230,10 +1264,14 @@ fn requirement_lines(
     if let (Ok(rank @ 1..), Some((team, female))) = (u8::try_from(v.required_honor_rank), player) {
         let title = crate::script::pvp::rank_title(
             &|key: &str| get(key).filter(|s| !s.is_empty()),
-            crate::script::pvp::RankTitle { rank, team, female },
+            crate::script::pvp::RankTitle {
+                rank: i32::from(rank),
+                team,
+                female,
+            },
         );
         if let Some(title) = title {
-            let ok = req.honor_rank >= rank;
+            let ok = req.honor_rank() >= rank;
             keyed("ITEM_REQ_SKILL", &[Arg::S(&title)], req_color(ok), false)?;
         }
     }
@@ -1246,6 +1284,17 @@ fn requirement_lines(
         };
         keyed(key, &[Arg::D(rating.into())], req_color(met), false)?;
     }
+    // The merchant's purchase group requirement (`0x62b727`..`0x62b7b5`): calls `0x754a20` with
+    // flag `8` (`0x7546f0` adds `0x247`, searching equipped items, bags, backpack, bank, keyring
+    // and currency); normal colour when any item in the group is held, red otherwise.
+    if let Some((name, owned)) = purchase_group {
+        keyed(
+            "ITEM_REQ_PURCHASE_GROUP",
+            &[Arg::S(&name)],
+            req_color(owned),
+            false,
+        )?;
+    }
     // The medal, `PVP_MEDAL<n>` inside ITEM_REQ_SKILL, red unless held (`0x62b7e3`).
     if v.required_city_rank != 0 {
         let medal = get(&format!("PVP_MEDAL{}", v.required_city_rank));
@@ -1256,11 +1305,7 @@ fn requirement_lines(
     }
     if let Some(rep) = &v.required_rep_line {
         // Red below the required rank (`[+0x58]`); an unfed faction reads as unmet.
-        let rank = req
-            .rep_ranks
-            .get(&v.required_rep_faction)
-            .copied()
-            .unwrap_or(0);
+        let rank = req.rep_rank(v.required_rep_faction);
         add((
             rep.clone(),
             req_color(u32::from(rank) >= v.required_rep_rank),
@@ -1292,7 +1337,10 @@ fn add_sell_price(lua: &Lua, this: &Table, v: &ItemTemplateView, sell: Sell) -> 
     }
     let (repairing, merchant_open) = {
         let model = crate::script::model_mut_of(lua);
-        (model.repair_mode, model.merchant.is_some())
+        (
+            crate::script::merchant::repair_mode(&model),
+            super::super::merchant::merchant_open(&model),
+        )
     };
     if repairing {
         return Ok(());

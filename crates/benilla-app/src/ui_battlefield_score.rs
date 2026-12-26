@@ -13,32 +13,57 @@ use bevy::prelude::*;
 
 use benilla_protocol::messages::PvpLogData;
 use benilla_ui::script::{
-    BattlefieldScoreRow, BattlefieldScores, BattlefieldStatColumn, BattlefieldTeamView, ScoreName,
-    UiScript,
+    BattlefieldScoreRow, BattlefieldScores, BattlefieldStatColumn, BattlefieldTeamView, ScoreBoard,
+    ScoreName,
 };
 
 use crate::names::NameCache;
-use crate::net::{ClientCommand, NetCommands};
+use crate::net::{ClientCommand, GuidIndex, NetCommands, ObjectStore};
 use crate::ui_battlefield::BattlefieldQueue;
-use crate::ui_script::live::UiEvents;
-use crate::ui_script::UiDrain;
 use crate::world_state_ui::WorldStateUiRes;
 
 /// `RequestBattlefieldScoreData`'s throttle (`0x54ce30`).
 const REQUEST_THROTTLE: Duration = Duration::from_millis(5000);
 
-/// The rows' pending names (`0xbea590`) and the finished flag (`0xbea588`).
+/// The client's scoreboard (`0xbea580`..`0xbea5ac`), held apart from the UI so a packet that lands
+/// before the in-game VM exists is read by it (`#1303`), plus the pending name set (`0xbea590`) and
+/// finished flag (`0xbea588`). The world entry zeroes it, a reload's included (`0x528010` ->
+/// `0x54ca50`); the sort criteria stay (`0xbea2c0`).
 #[derive(Resource, Default)]
 pub(crate) struct BattlefieldScoreboard {
     /// The guids whose answer the rebuild waits on: one callback each (`0x54d460`).
     pending: HashSet<u64>,
     ended: bool,
+    pub(crate) board: ScoreBoard,
 }
 
 impl BattlefieldScoreboard {
     /// Whether a row's name is still being asked for, which holds the rebuild (`0x54aa39`).
     pub(crate) fn names_pending(&self) -> bool {
         !self.pending.is_empty()
+    }
+}
+
+/// Rebuild the ECS scoreboard (`0x54aa30`) and fire `UPDATE_BATTLEFIELD_SCORE` if no names are
+/// pending.
+pub(crate) fn rebuild_in_world(world: &mut World) {
+    let arena = world
+        .get_resource::<BattlefieldQueue>()
+        .is_some_and(BattlefieldQueue::in_arena);
+    let ran = world.resource_scope(|world, mut sb: Mut<BattlefieldScoreboard>| {
+        let pending = sb.names_pending();
+        let names = world.get_resource::<NameCache>();
+        let index = world.get_resource::<GuidIndex>();
+        sb.board.rebuild_with(pending, arena, |guid| {
+            score_name(names?, guid, |g| {
+                let &e = index?.0.get(&g)?;
+                let store = world.get::<ObjectStore>(e)?;
+                Some((store.0.unit_race()?, store.0.unit_class()?))
+            })
+        })
+    });
+    if ran {
+        crate::ui_script::safe_world::raise(world, "UPDATE_BATTLEFIELD_SCORE", Vec::new());
     }
 }
 
@@ -129,42 +154,50 @@ fn board_log(log: PvpLogData) -> BattlefieldScores {
     }
 }
 
-/// The score request (`0x54ce30`): once asked, a finished match's or an arena's board is not
-/// asked again; otherwise once per 5000 ms.
-fn drain_battlefield_score(
-    (script, _live): (Option<NonSendMut<UiScript>>, crate::ui_script::LendLive),
-    mut clock: ResMut<ScoreRequestClock>,
-    board: Res<BattlefieldScoreboard>,
-    queue: Res<BattlefieldQueue>,
-    commands: Res<NetCommands>,
-) {
-    let Some(mut script) = script else {
+/// `RequestBattlefieldScoreData` inside its call (`0x54dca0` -> `0x54ce30`): once asked, a
+/// finished match's or an arena's board is not asked again; otherwise once per 5000 ms.
+pub(crate) fn request_score(world: &mut World) {
+    // The arena test reads the instance type (`0x54ce4d`).
+    let settled = world
+        .get_resource::<BattlefieldScoreboard>()
+        .is_some_and(|b| b.ended)
+        || world
+            .get_resource::<BattlefieldQueue>()
+            .is_some_and(BattlefieldQueue::in_arena);
+    let Some(net) = world.get_resource::<NetCommands>().map(|n| n.0.clone()) else {
         return;
     };
-    if script.take_battlefield_score_requests() == 0 {
+    let Some(mut clock) = world.get_resource_mut::<ScoreRequestClock>() else {
         return;
-    }
-    // The arena test reads the instance type (`0x54ce4d`).
-    if clock.0.is_some() && (board.ended || queue.in_arena()) {
+    };
+    if clock.0.is_some() && settled {
         return;
     }
     let now = Instant::now();
     if clock.0.is_none_or(|t| now >= t) {
         clock.0 = Some(now + REQUEST_THROTTLE);
-        let _ = commands.0.send(ClientCommand::RequestBattlefieldScoreData);
+        let _ = net.send(ClientCommand::RequestBattlefieldScoreData);
     }
 }
 
-/// The world entry's board part (`0x54ca50`): clock, finished flag and pending names (`0x54cad9`, `0x54cb03`).
-pub(crate) fn enter_world(world: &mut World) {
+/// The battlefield's game init (`0x52b550` -> `0x54e720`), at each login and never on a
+/// `/reload`: the whole board, its sort criteria included, back to its start.
+pub(crate) fn initialize_game(world: &mut World) {
     if let Some(mut board) = world.get_resource_mut::<BattlefieldScoreboard>() {
         *board = BattlefieldScoreboard::default();
     }
+}
+
+/// The world entry's board part (`0x54ca50`): clock, finished flag, pending names, and rows/columns
+/// (`0x54cad9`, `0x54cb03`); sort criteria persist across world entries.
+pub(crate) fn enter_world(world: &mut World) {
+    if let Some(mut board) = world.get_resource_mut::<BattlefieldScoreboard>() {
+        board.pending.clear();
+        board.ended = false;
+        board.board.reset_on_world_enter();
+    }
     if let Some(mut clock) = world.get_resource_mut::<ScoreRequestClock>() {
         clock.0 = None;
-    }
-    if let Some(mut ui) = world.get_resource_mut::<UiEvents>() {
-        ui.write(UiScript::reset_battlefield_scores_on_world_enter);
     }
 }
 
@@ -181,8 +214,6 @@ mod net {
     pub(super) fn register(app: &mut App) {
         use SessionEventKind as K;
         app.net_handler(K::PvpLogData, on_pvp_log_data)
-            .net_handler(K::PlayerName, on_name_answer)
-            .net_handler(K::PlayerNameMiss, on_name_answer)
             .net_handler(K::Disconnected, on_session_end);
     }
 
@@ -191,9 +222,13 @@ mod net {
         In(_): In<SessionEvent>,
         mut board: ResMut<BattlefieldScoreboard>,
         mut clock: ResMut<ScoreRequestClock>,
+        mut name_waits: Option<ResMut<crate::names::NameWaits>>,
     ) {
         *board = BattlefieldScoreboard::default();
         clock.0 = None;
+        if let Some(waits) = name_waits.as_deref_mut() {
+            waits.cancel(|w| w == crate::names::NameWait::BattlefieldScore);
+        }
     }
 
     /// `MSG_PVP_LOG_DATA` (`0x54d280`): the log written, uncached names asked (`0x54d469`), then the rebuild with none pending (`0x54d495`).
@@ -201,6 +236,7 @@ mod net {
         In(ev): In<SessionEvent>,
         mut board: ResMut<BattlefieldScoreboard>,
         mut names: ResMut<NameCache>,
+        mut name_waits: Option<ResMut<crate::names::NameWaits>>,
         commands: Res<NetCommands>,
         mut ui: ResMut<UiEvents>,
     ) {
@@ -208,57 +244,91 @@ mod net {
             return;
         };
         board.pending.clear();
+        if let Some(waits) = name_waits.as_deref_mut() {
+            waits.cancel(|w| w == crate::names::NameWait::BattlefieldScore);
+        }
         board.ended = data.ended;
         for row in &data.rows {
             if names.answered_unknown(row.guid) {
                 names.invalidate_player(row.guid);
             }
             if names.resolve(row.guid, &commands).is_none() {
-                board.pending.insert(row.guid);
+                // The board's callback on the record, once per pending name (`0x54ca30`).
+                if board.pending.insert(row.guid) {
+                    if let Some(waits) = name_waits.as_deref_mut() {
+                        waits.wait(
+                            crate::names::NameKey::Player(row.guid),
+                            crate::names::NameWait::BattlefieldScore,
+                        );
+                    }
+                }
             }
         }
-        let log = board_log(data);
-        ui.write(move |s| s.set_battlefield_log(log));
+        board.board.set_log(board_log(data));
         if !board.names_pending() {
-            ui.write(|s| s.rebuild_battlefield_scores());
-        }
-    }
-
-    /// A name answer counts its rows down, and the last runs the rebuild (`0x54ca30`); a retry still waits (`0x67a360`).
-    fn on_name_answer(
-        In(ev): In<SessionEvent>,
-        mut board: ResMut<BattlefieldScoreboard>,
-        mut ui: ResMut<UiEvents>,
-    ) {
-        use benilla_protocol::messages::NameQueryMiss;
-        let guid = match ev {
-            SessionEvent::PlayerName { guid, .. } => guid,
-            SessionEvent::PlayerNameMiss {
-                miss: NameQueryMiss::Retry,
-                ..
-            } => return,
-            SessionEvent::PlayerNameMiss { guid, .. } => guid,
-            _ => return,
-        };
-        if !board.pending.remove(&guid) {
-            return;
-        }
-        if !board.names_pending() {
-            ui.write(|s| s.rebuild_battlefield_scores());
+            ui.world(super::rebuild_in_world);
         }
     }
 }
 
-/// What the verbs read live: the name cache and the pending count.
+/// The board's callback at its turn on a row's record, named or denied: the last pending runs the
+/// rebuild (`0x54ca30`).
+pub(crate) fn name_callback(world: &mut World, guid: u64) {
+    let Some(mut board) = world.get_resource_mut::<BattlefieldScoreboard>() else {
+        return;
+    };
+    if !board.pending.remove(&guid) || board.names_pending() {
+        return;
+    }
+    rebuild_in_world(world);
+}
+
+/// What the verbs read and mutate live: the ECS scoreboard, name cache, and pending count.
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct ScoreView<'w> {
-    board: Option<Res<'w, BattlefieldScoreboard>>,
+    board: Option<ResMut<'w, BattlefieldScoreboard>>,
     names: Option<Res<'w, NameCache>>,
 }
 
 impl ScoreView<'_> {
     pub(crate) fn names_pending(&self) -> bool {
         self.board.as_ref().is_some_and(|b| b.names_pending())
+    }
+
+    pub(crate) fn board(&self) -> Option<&ScoreBoard> {
+        self.board.as_deref().map(|b| &b.board)
+    }
+
+    pub(crate) fn set_filter_and_rebuild(
+        &mut self,
+        filter: i32,
+        arena: bool,
+        unit_traits: impl Fn(u64) -> Option<(u8, u8)>,
+    ) -> Option<bool> {
+        let sb = self.board.as_deref_mut()?;
+        let pending = sb.names_pending();
+        let names = self.names.as_deref();
+        sb.board.filter = filter;
+        Some(sb.board.rebuild_with(pending, arena, |guid| {
+            score_name(names?, guid, &unit_traits)
+        }))
+    }
+
+    pub(crate) fn sort_by_column(
+        &mut self,
+        column: u32,
+        arena: bool,
+        unit_traits: impl Fn(u64) -> Option<(u8, u8)>,
+    ) -> Option<bool> {
+        let sb = self.board.as_deref_mut()?;
+        let pending = sb.names_pending();
+        let names = self.names.as_deref();
+        Some(
+            sb.board
+                .sort_by_column_with(column, pending, arena, |guid| {
+                    score_name(names?, guid, &unit_traits)
+                }),
+        )
     }
 
     pub(crate) fn name(
@@ -276,15 +346,16 @@ impl Plugin for BattlefieldScorePlugin {
     fn build(&self, app: &mut App) {
         net::register(app);
         app.init_resource::<BattlefieldScoreboard>()
-            .init_resource::<ScoreRequestClock>()
-            .add_systems(Update, drain_battlefield_score.in_set(UiDrain));
+            .init_resource::<ScoreRequestClock>();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui_script::live::UiEvents;
     use benilla_formats::{WorldStateUiCatalog, WorldStateUiRow};
+    use benilla_ui::script::UiScript;
 
     fn wotlk_score_frame() -> UiScript {
         let mut script = UiScript::new().unwrap();
@@ -372,6 +443,7 @@ mod tests {
         let mut app = App::new();
         app.insert_resource(NetCommands(tx))
             .init_resource::<NameCache>()
+            .init_resource::<crate::names::NameWaits>()
             .init_resource::<BattlefieldScoreboard>()
             .init_resource::<ScoreRequestClock>();
         crate::names::net::register(&mut app);
@@ -542,5 +614,40 @@ mod tests {
             errors.iter().all(|e| !e.contains("WorldState")),
             "score frame errors: {errors:?}"
         );
+    }
+
+    /// `#1303`: a `MSG_PVP_LOG_DATA` that arrives before the UI VM exists lives in
+    /// `BattlefieldScoreboard` and is visible to the VM created after it.
+    #[test]
+    fn ecs_scoreboard_survives_vm_replacement() {
+        let (mut app, _rx) = app();
+        app.world_mut().init_resource::<BattlefieldQueue>();
+        app.world_mut().init_resource::<GuidIndex>();
+        app.world_mut().resource_mut::<NameCache>().insert_player(
+            0x11,
+            "Thrall".into(),
+            Some((2, 7, 0)),
+        );
+        // Log arrives with NO UiScript in the world yet.
+        crate::net::handlers::dispatch(
+            app.world_mut(),
+            vec![benilla_protocol::SessionEvent::PvpLogData(log(&[0x11]))],
+        );
+        crate::ui_script::live::UiEvents::run_steps(app.world_mut());
+
+        // Mount a brand-new VM (a late UI boot) and query it live.
+        let script = UiScript::new().unwrap();
+        app.world_mut().insert_non_send_resource(script);
+        let (count, winner, name) = crate::ui_script::live::with_live_world(app.world_mut(), |s| {
+            (
+                s.eval::<i64>("return GetNumBattlefieldScores()").unwrap(),
+                s.eval::<i64>("return GetBattlefieldWinner()").unwrap(),
+                s.eval::<String>("return GetBattlefieldScore(1)").unwrap(),
+            )
+        })
+        .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(winner, 1);
+        assert_eq!(name, "Thrall");
     }
 }

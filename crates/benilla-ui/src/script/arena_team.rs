@@ -96,7 +96,8 @@ pub struct ArenaTeamSlotView {
     pub members: Vec<ArenaTeamMemberView>,
 }
 
-/// A captain's or member's send, the team id resolved from the slot (0 off the three).
+/// A captain's or member's send, the team id resolved from the slot (0 off the three), applied
+/// by the app inside the call ([`super::ScriptCall::ArenaTeam`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArenaTeamRequest {
     Roster { team_id: u32 },
@@ -121,7 +122,6 @@ pub(crate) struct ArenaTeams {
     sort: [(u32, bool); ROSTER_COLUMNS],
     /// The selected member (`0xc0f838`), a guid.
     selected: u64,
-    requests: Vec<ArenaTeamRequest>,
 }
 
 impl Default for ArenaTeams {
@@ -130,7 +130,6 @@ impl Default for ArenaTeams {
             show_offline: true,
             sort: std::array::from_fn(|i| (i as u32, false)),
             selected: 0,
-            requests: Vec::new(),
         }
     }
 }
@@ -239,9 +238,19 @@ pub(crate) fn rating_met(rating: u32, bracket: i32) -> bool {
 }
 
 impl super::UiScript {
+    /// The arena team calls made with no host lent to apply them.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn take_arena_team_requests(&mut self) -> Vec<ArenaTeamRequest> {
-        drain_field!(self, arena_teams.requests)
+        self.take_calls_where(|c| match c {
+            super::ScriptCall::ArenaTeam(request) => Some(request.clone()),
+            _ => None,
+        })
     }
+}
+
+/// An arena team verb's send, inside the call. The caller holds no model borrow.
+fn request(lua: &Lua, request: ArenaTeamRequest) {
+    super::calls::make(lua, super::ScriptCall::ArenaTeam(request));
 }
 
 fn read(lua: &Lua) -> mlua::AppDataRef<'_, crate::script::ModelCell> {
@@ -554,12 +563,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let team =
                 (number_arg(lua, team, "Usage: ArenaTeamRoster(team)")? as u32).wrapping_sub(1);
             let team_id = team_id(team);
-            let mut model = crate::script::model_mut_of(lua);
-            if team_id != 0 && player_exists(&model) {
-                model
-                    .arena_teams
-                    .requests
-                    .push(ArenaTeamRequest::Roster { team_id });
+            let exists = player_exists(&read(lua));
+            if team_id != 0 && exists {
+                request(lua, ArenaTeamRequest::Roster { team_id });
             }
             Ok(())
         })?,
@@ -630,13 +636,12 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 }
                 checked_name(&who)?;
                 let team_id = team_id(team);
-                let mut model = crate::script::model_mut_of(lua);
-                let request = match kind {
+                let sent = match kind {
                     0 => ArenaTeamRequest::Invite { team_id, name: who },
                     1 => ArenaTeamRequest::Remove { team_id, name: who },
                     _ => ArenaTeamRequest::Leader { team_id, name: who },
                 };
-                model.arena_teams.requests.push(request);
+                request(lua, sent);
                 Ok(())
             })?,
         )?;
@@ -651,12 +656,14 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             lua.create_function(move |lua, team: Value| {
                 let team = (number_arg(lua, team, usage)? as u32).wrapping_sub(1);
                 let team_id = team_id(team);
-                let mut model = crate::script::model_mut_of(lua);
-                model.arena_teams.requests.push(if disband {
-                    ArenaTeamRequest::Disband { team_id }
-                } else {
-                    ArenaTeamRequest::Leave { team_id }
-                });
+                request(
+                    lua,
+                    if disband {
+                        ArenaTeamRequest::Disband { team_id }
+                    } else {
+                        ArenaTeamRequest::Leave { team_id }
+                    },
+                );
                 Ok(())
             })?,
         )?;
@@ -667,13 +674,16 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         g.set(
             name,
             lua.create_function(move |lua, ()| {
-                let mut model = crate::script::model_mut_of(lua);
-                if player_exists(&model) {
-                    model.arena_teams.requests.push(if accept {
-                        ArenaTeamRequest::Accept
-                    } else {
-                        ArenaTeamRequest::Decline
-                    });
+                let exists = player_exists(&read(lua));
+                if exists {
+                    request(
+                        lua,
+                        if accept {
+                            ArenaTeamRequest::Accept
+                        } else {
+                            ArenaTeamRequest::Decline
+                        },
+                    );
                 }
                 Ok(())
             })?,
@@ -746,65 +756,69 @@ mod tests {
         let s = vm();
         assert_eq!(s.arity("GetArenaTeam(1)").unwrap(), 22);
         assert!(s.eval::<bool>("return GetArenaTeam(1) == nil").unwrap());
-        let _live = crate::script::live::lend_arena_teams(team());
-        let got = s
-            .eval::<String>(
-                "local n, size, rating, games, wins, sgames, swins, played, splayed, rank, \
+        let mut live_v = crate::script::live::arena_teams(team());
+        crate::script::live::lending(&mut live_v, || {
+            let got = s
+                .eval::<String>(
+                    "local n, size, rating, games, wins, sgames, swins, played, splayed, rank, \
                  personal, r, g, b, emblem = GetArenaTeam(1) \
                  return table.concat({n, size, rating, games, wins, sgames, swins, played, \
                  splayed, rank, personal, emblem}, ',') .. '|' .. r .. ',' .. b",
-            )
-            .unwrap();
-        assert_eq!(got, "Probes,2,1500,4,2,10,6,4,10,12,1520,7|1,0");
-        assert!(s.eval::<bool>("return GetArenaTeam(2) == nil").unwrap());
-        assert_eq!(s.eval::<i64>("return IsArenaTeamCaptain(1)").unwrap(), 1);
-        assert!(s.eval::<bool>("return IsInArenaTeam() == true").unwrap());
+                )
+                .unwrap();
+            assert_eq!(got, "Probes,2,1500,4,2,10,6,4,10,12,1520,7|1,0");
+            assert!(s.eval::<bool>("return GetArenaTeam(2) == nil").unwrap());
+            assert_eq!(s.eval::<i64>("return IsArenaTeamCaptain(1)").unwrap(), 1);
+            assert!(s.eval::<bool>("return IsInArenaTeam() == true").unwrap());
+        });
     }
 
     #[test]
     fn the_roster_sorts_by_name_and_selects_by_guid() {
         let s = vm();
-        let _live = crate::script::live::lend_arena_teams(team());
-        assert_eq!(
-            s.eval::<i64>("return GetNumArenaTeamMembers(1)").unwrap(),
-            2
-        );
-        assert_eq!(
-            s.eval::<String>("return (GetArenaTeamRosterInfo(1, 1))")
-                .unwrap(),
-            "Claude",
-            "name A to Z first"
-        );
-        assert_eq!(s.arity("GetArenaTeamRosterInfo(1, 9)").unwrap(), 10);
-        s.run("SetArenaTeamRosterSelection(1, 2)").unwrap();
-        assert_eq!(
-            s.eval::<i64>("return GetArenaTeamRosterSelection(1)")
-                .unwrap(),
-            2
-        );
-        s.run("SortArenaTeamRoster('name')").unwrap();
-        assert_eq!(
-            s.eval::<String>("return (GetArenaTeamRosterInfo(1, 1))")
-                .unwrap(),
-            "Zed",
-            "the front column flips"
-        );
-        assert_eq!(
-            s.eval::<i64>("return GetArenaTeamRosterSelection(1)")
-                .unwrap(),
-            1,
-            "the selection follows its guid"
-        );
-        s.run("SetArenaTeamRosterShowOffline(nil)").unwrap();
-        assert_eq!(
-            s.eval::<i64>("return GetNumArenaTeamMembers(1)").unwrap(),
-            1
-        );
-        assert_eq!(
-            s.eval::<i64>("return GetNumArenaTeamMembers(1, 1)")
-                .unwrap(),
-            2
-        );
+        let mut live_v = crate::script::live::arena_teams(team());
+        crate::script::live::lending(&mut live_v, || {
+            assert_eq!(
+                s.eval::<i64>("return GetNumArenaTeamMembers(1)").unwrap(),
+                2
+            );
+            assert_eq!(
+                s.eval::<String>("return (GetArenaTeamRosterInfo(1, 1))")
+                    .unwrap(),
+                "Claude",
+                "name A to Z first"
+            );
+            assert_eq!(s.arity("GetArenaTeamRosterInfo(1, 9)").unwrap(), 10);
+            s.run("SetArenaTeamRosterSelection(1, 2)").unwrap();
+            assert_eq!(
+                s.eval::<i64>("return GetArenaTeamRosterSelection(1)")
+                    .unwrap(),
+                2
+            );
+            s.run("SortArenaTeamRoster('name')").unwrap();
+            assert_eq!(
+                s.eval::<String>("return (GetArenaTeamRosterInfo(1, 1))")
+                    .unwrap(),
+                "Zed",
+                "the front column flips"
+            );
+            assert_eq!(
+                s.eval::<i64>("return GetArenaTeamRosterSelection(1)")
+                    .unwrap(),
+                1,
+                "the selection follows its guid"
+            );
+            s.run("SetArenaTeamRosterShowOffline(nil)").unwrap();
+            assert_eq!(
+                s.eval::<i64>("return GetNumArenaTeamMembers(1)").unwrap(),
+                1
+            );
+            assert_eq!(
+                s.eval::<i64>("return GetNumArenaTeamMembers(1, 1)")
+                    .unwrap(),
+                2
+            );
+        });
     }
 
     /// The rating check matches the size against the last roster's type (`0x5a3823`), never the cache record's.
@@ -812,47 +826,53 @@ mod tests {
     fn the_rating_check_reads_the_rosters_team_type() {
         let mut slots = team();
         {
-            let _live = crate::script::live::lend_arena_teams(slots.clone());
-            assert!(
-                rating_met(1500, 0),
-                "a 2v2 roster rated 1500, personal 1520"
-            );
-            assert!(!rating_met(1501, 0), "the team's rating short");
-            assert!(!rating_met(1500, 1), "no 3v3 slot");
+            let mut live_v = crate::script::live::arena_teams(slots.clone());
+            crate::script::live::lending(&mut live_v, || {
+                assert!(
+                    rating_met(1500, 0),
+                    "a 2v2 roster rated 1500, personal 1520"
+                );
+                assert!(!rating_met(1501, 0), "the team's rating short");
+                assert!(!rating_met(1500, 1), "no 3v3 slot");
+            });
         }
         slots[0].roster_type = 0;
-        let _live = crate::script::live::lend_arena_teams(slots);
-        assert!(
-            !rating_met(1500, 0),
-            "no roster yet, whatever the record says"
-        );
+        let mut live_v = crate::script::live::arena_teams(slots);
+        crate::script::live::lending(&mut live_v, || {
+            assert!(
+                !rating_met(1500, 0),
+                "no roster yet, whatever the record says"
+            );
+        });
     }
 
     #[test]
     fn the_sends_resolve_the_team_id() {
         let mut s = vm();
-        let _live = crate::script::live::lend_arena_teams(team());
-        s.run(
-            "ArenaTeamRoster(1) ArenaTeamRoster(2) ArenaTeamInviteByName(1, 'Claudetwo') \
+        let mut live_v = crate::script::live::arena_teams(team());
+        crate::script::live::lending(&mut live_v, || {
+            s.run(
+                "ArenaTeamRoster(1) ArenaTeamRoster(2) ArenaTeamInviteByName(1, 'Claudetwo') \
              ArenaTeamInviteByName(1, '') ArenaTeamLeave(3) AcceptArenaTeam()",
-        )
-        .unwrap();
-        assert_eq!(
-            s.take_arena_team_requests(),
-            vec![
-                ArenaTeamRequest::Roster { team_id: 9 },
-                ArenaTeamRequest::Invite {
-                    team_id: 9,
-                    name: "Claudetwo".into()
-                },
-                ArenaTeamRequest::Leave { team_id: 0 },
-                ArenaTeamRequest::Accept,
-            ]
-        );
-        let err = s
-            .run(&format!("ArenaTeamInviteByName(1, '{}')", "x".repeat(49)))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("Name too long"), "{err}");
+            )
+            .unwrap();
+            assert_eq!(
+                s.take_arena_team_requests(),
+                vec![
+                    ArenaTeamRequest::Roster { team_id: 9 },
+                    ArenaTeamRequest::Invite {
+                        team_id: 9,
+                        name: "Claudetwo".into()
+                    },
+                    ArenaTeamRequest::Leave { team_id: 0 },
+                    ArenaTeamRequest::Accept,
+                ]
+            );
+            let err = s
+                .run(&format!("ArenaTeamInviteByName(1, '{}')", "x".repeat(49)))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("Name too long"), "{err}");
+        });
     }
 }

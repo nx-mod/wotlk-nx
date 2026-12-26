@@ -2,7 +2,7 @@
 
 use super::common::script;
 
-/// Bucket membership is the keyboard-enabled flag, which `SetScript` never sets.
+/// `SetScript` writes the handler without enabling its event (`0x49ed6a`).
 #[test]
 fn a_key_script_alone_does_not_put_a_frame_in_the_walk() {
     let mut s = script();
@@ -285,4 +285,135 @@ fn a_key_up_goes_to_the_frame_that_took_its_press() {
     assert_eq!(ups(&s), "low SPACE", "…and runs nothing");
     assert!(!s.key_up("ESCAPE"), "no press, no capture");
     assert!(s.errors().is_empty(), "{:?}", s.errors());
+}
+
+/// `EnableKeyboard` on a shown frame whose keyboard was off registers it at the tail of its level
+/// in the key list (`0x4a0f2b` -> `0x48f6d0` -> `0x495670`), so a frame linked after it walks
+/// first; turning it on again while on, or while hidden, registers nothing.
+#[test]
+fn a_keyboard_turned_on_while_shown_joins_its_levels_tail_in_the_walk() {
+    let mut s = script();
+    s.run(
+        r#"
+        winner = nil
+        function mk(name)
+            local f = CreateFrame("Frame", name)
+            f:SetScript("OnKeyDown", function() winner = name end)
+            return f
+        end
+        early = mk("KbEarly")
+        late = mk("KbLate")
+        late:EnableKeyboard(true)
+        early:EnableKeyboard(true)
+    "#,
+    )
+    .unwrap();
+    assert!(s.key_input("A"));
+    assert_eq!(
+        s.eval::<Option<String>>("return winner")
+            .unwrap()
+            .as_deref(),
+        Some("KbLate"),
+        "the frame turned on last walks after its level's others, though linked first"
+    );
+
+    s.run("winner = nil; late:EnableKeyboard(true)").unwrap();
+    assert!(s.key_input("A"));
+    assert_eq!(
+        s.eval::<Option<String>>("return winner")
+            .unwrap()
+            .as_deref(),
+        Some("KbLate"),
+        "a turn-on while already on keeps the frame's place"
+    );
+
+    s.run(
+        r#"
+        winner = nil
+        late:EnableKeyboard(false)
+        late:Hide()
+        late:EnableKeyboard(true)
+    "#,
+    )
+    .unwrap();
+    assert!(s.key_input("A"));
+    assert_eq!(
+        s.eval::<Option<String>>("return winner")
+            .unwrap()
+            .as_deref(),
+        Some("KbEarly"),
+        "hidden, it is out of the walk"
+    );
+    s.run("winner = nil; late:Show()").unwrap();
+    assert!(s.key_input("A"));
+    assert_eq!(
+        s.eval::<Option<String>>("return winner")
+            .unwrap()
+            .as_deref(),
+        Some("KbEarly"),
+        "the show links it at its level's tail (0x4960f0), after the frame already there"
+    );
+    assert!(s.errors().is_empty(), "{:?}", s.errors());
+}
+
+#[test]
+fn enabling_keyboard_joins_only_the_missing_walk() {
+    for (handler, expected) in [("OnChar", "BA"), ("OnKeyDown", "AB"), ("OnKeyUp", "AB")] {
+        let mut s = script();
+        let doc = crate::framexml::parse(&format!(
+            r#"<Ui>
+                <Frame name="A"><Scripts><{handler}>seen = seen .. "A"</{handler}></Scripts></Frame>
+                <Frame name="B" enableKeyboard="true"/>
+            </Ui>"#
+        ))
+        .unwrap();
+        crate::loader::load(&s, &doc, &|_| None);
+        s.run(
+            r#"
+            assert(A:IsKeyboardEnabled() and A:GetFrameLevel() == B:GetFrameLevel())
+            seen = ""
+            function record(self) seen = seen .. self:GetName() end
+            A:SetScript("OnChar", record)
+            A:SetScript("OnKeyDown", record)
+            B:SetScript("OnChar", record)
+            B:SetScript("OnKeyDown", record)
+            A:EnableKeyboard(true)
+        "#,
+        )
+        .unwrap();
+        assert!(s.key_input("K"));
+        assert!(s.char_input("k"));
+        assert_eq!(
+            s.eval::<String>("return seen").unwrap(),
+            expected,
+            "{handler}"
+        );
+        s.run("seen = ''").unwrap();
+        assert!(s.frame_key_input("BACKSPACE"));
+        assert_eq!(s.eval::<String>("return seen").unwrap(), &expected[..1]);
+        s.run("A:EnableKeyboard(false); assert(not A:IsKeyboardEnabled()); seen = ''")
+            .unwrap();
+        assert!(s.key_input("L"));
+        assert!(s.char_input("l"));
+        assert_eq!(s.eval::<String>("return seen").unwrap(), "BB");
+    }
+}
+
+#[test]
+fn a_template_enables_only_its_own_keyboard_event() {
+    let mut s = script();
+    let doc = crate::framexml::parse(r#"<Ui>
+        <Frame name="Keys" virtual="true"><Scripts><OnKeyUp>released = true</OnKeyUp></Scripts></Frame>
+    </Ui>"#).unwrap();
+    crate::loader::load(&s, &doc, &|_| None);
+    s.run(
+        r#"
+        f = CreateFrame("Frame", nil, nil, "Keys")
+        assert(f:IsKeyboardEnabled())
+        f:SetScript("OnChar", function() end)
+    "#,
+    )
+    .unwrap();
+    assert!(s.key_input("K"));
+    assert!(!s.char_input("k"));
 }

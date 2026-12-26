@@ -10,8 +10,9 @@
 //! The plane goes into the instance's rig-slot [`WaterClips`] word, which both the twin set
 //! (`model_render::classify_water_side`, [`sync_straddle_twins`]) and the shader's
 //! `WOW_WATER_CLIP` read, so they cannot disagree. Chained models (worn gear, spell kits) take
-//! their body's word. Slot-0 content (map doodads, unskinned models) keeps one list per model by a
-//! sign test at its origin; its only translucent moments are the distance-fade ring's small props.
+//! their body's word. Slot-0 content (map doodads, unskinned models) has no row: each such batch
+//! bands by its own bound, and its material carries the word (`model_render::WaterlineClip`). One a
+//! fade writes keeps one list, by a sign test at its origin.
 
 use std::sync::Arc;
 
@@ -27,7 +28,7 @@ use benilla_assets::materials::WowModelMaterial;
 
 use crate::mesh_tag::MAX_RIG_SLOTS;
 use crate::model_fade::{ParentModel, MAX_MODEL_CHAIN};
-use crate::model_render::FarSideTwins;
+use crate::model_render::{FarSideTwins, M2BatchSort};
 use crate::particles::WaterInterleave;
 use crate::rig_palette::RigSkin;
 use crate::world_unit::WorldUnit;
@@ -112,7 +113,7 @@ pub(crate) struct StraddleTwin(Entity);
 
 /// On a twin: the batch it doubles, which also keeps it out of the classifier's walk.
 #[derive(Component)]
-pub(crate) struct StraddleTwinOf(Entity);
+pub(crate) struct StraddleTwinOf(pub(crate) Entity);
 
 /// The reference's side booleans for a bound centre `d` yd over its plane with slack `r`,
 /// `(d ≥ −r, d ≤ r)`, both ties inclusive; NaN keeps neither.
@@ -325,6 +326,7 @@ type StraddleParts<'w, 's> = Query<
         Option<&'static Aabb>,
         Has<NoFrustumCulling>,
         Option<&'static RenderLayers>,
+        Option<&'static M2BatchSort>,
     ),
     (
         Without<StraddleTwinOf>,
@@ -345,7 +347,7 @@ pub(crate) fn sync_straddle_twins(
         &mut MeshMaterial3d<WowModelMaterial>,
     )>,
 ) {
-    for (part, tag, mesh, mat, straddling, twin, aabb, no_cull, layers) in &parts {
+    for (part, tag, mesh, mat, straddling, twin, aabb, no_cull, layers, sort) in &parts {
         match twin {
             None if straddling => {
                 // A miss: the handle moved since the twin was built; next frame rebuilds it.
@@ -369,6 +371,10 @@ pub(crate) fn sync_straddle_twins(
                 }
                 if let Some(layers) = layers {
                     t.insert(layers.clone());
+                }
+                // Both lists sort by the same keys.
+                if let Some(sort) = sort {
+                    t.insert(*sort);
                 }
                 let t = t.id();
                 commands.entity(part).insert(StraddleTwin(t));
@@ -437,11 +443,19 @@ pub fn plugin(app: &mut App) {
             Update,
             band_instances
                 .after(crate::liquid::SubmersionVerdict)
-                .before(crate::model_render::classify_water_side),
+                .before(crate::model_render::classify_water_side)
+                // The world at the camera (`0x7831a0` at `0x4faadf`).
+                .in_set(crate::schedule::WorldWork::Update),
         )
         .add_systems(
             PostUpdate,
-            sync_straddle_twins.after(crate::zfill::sync_zfill_twins),
+            // The render's draw set (`0x4f8ea0`).
+            sync_straddle_twins
+                .in_set(crate::schedule::WorldWork::Render)
+                .after(crate::zfill::sync_zfill_twins)
+                // Ahead of Bevy's bounds and mesh-change marks, which take the twin's mesh this frame.
+                .before(bevy::camera::visibility::VisibilitySystems::CalculateBounds)
+                .before(bevy::mesh::mark_3d_meshes_as_changed_if_their_assets_changed),
         );
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render.add_systems(

@@ -5,8 +5,7 @@
 use bevy::prelude::*;
 
 use super::{
-    floor_z_at, point_in_poly_2d, portal_poly, DownRaySeeds, FloodTrace, Rect, WmoModel, EXTERIOR,
-    MAX_FLOOR_DROP,
+    floor_z_at, portal_poly, DownRaySeeds, FloodTrace, Rect, WmoModel, EXTERIOR, MAX_FLOOR_DROP,
 };
 
 /// The portal-cull probe: dumped at a broken spot, the seed's evidence and every portal verdict
@@ -36,11 +35,11 @@ impl TraceLog {
             model.wmo_id, eye[0], eye[1], eye[2]
         );
         // The terrain leg the WMO hit races: a surface above the eye is off the down segment; one
-        // below it beats any deeper WMO face, and the eye is over open ground.
+        // below it beats any deeper WMO face, and loses to any WMO face between it and the eye.
         text.push_str(&match terrain_z {
             None => "  terrain under: none (off-tile, mid-decode, or an MCNK hole)\n".to_string(),
             Some(z) if z > eye[2] => format!("  terrain under: none (surface z={z:.2} is ABOVE the eye — not on the down segment)\n"),
-            Some(z) => format!("  terrain under: z={z:.2} (beats any WMO face below it ⇒ outside)\n"),
+            Some(z) => format!("  terrain under: z={z:.2} (beats any WMO face below it; a face above it keeps the room)\n"),
         });
         for (gi, g) in model.group_nav.iter().enumerate() {
             text.push_str(&format!(
@@ -71,35 +70,29 @@ impl TraceLog {
         for (gi, g) in model.group_nav.iter().enumerate() {
             let start = g.ref_start as usize;
             let end = (start + g.ref_count as usize).min(model.portal_refs.len());
-            for r in &model.portal_refs[start..end] {
+            // A start past the table (a portal-less group's) reads no refs, not a panic.
+            for r in model.portal_refs.get(start..end).unwrap_or(&[]) {
                 let Some(info) = model.portal_infos.get(r.portal as usize) else {
                     continue;
                 };
-                let [nx, ny, nz, d] = info.plane;
-                if nz.abs() < super::PORTAL_NEAR_PARALLEL {
-                    // A vertical doorway: only the 0.1 yd in-plane snap can cross it.
-                    let dist = nx * eye[0] + ny * eye[1] + nz * eye[2] + d;
-                    if dist.abs() <= super::PORTAL_PLANE_SNAP {
-                        text.push_str(&format!(
-                            "  portal snap: p{} |d|={:.3} (g{gi:02} ref, nbr g{:02})\n",
-                            r.portal,
-                            dist.abs(),
-                            r.group
-                        ));
-                    }
+                let Some(verts) = portal_poly(&model.portal_vertices, info) else {
                     continue;
-                }
-                let z = -(nx * eye[0] + ny * eye[1] + d) / nz;
-                if z > eye[2] || z < eye[2] - MAX_FLOOR_DROP {
-                    continue;
-                }
-                if let Some(verts) = portal_poly(&model.portal_vertices, info) {
-                    if point_in_poly_2d(verts.iter().map(|v| (v[0], v[1])), (eye[0], eye[1])) {
-                        text.push_str(&format!(
-                            "  portal crossing: p{} z={z:.2} (g{gi:02} ref, nbr g{:02})\n",
-                            r.portal, r.group
-                        ));
-                    }
+                };
+                let down = [0.0, 0.0, -1.0];
+                match benilla_movement::portal::crossing(
+                    info.plane,
+                    verts,
+                    eye,
+                    down,
+                    benilla_movement::portal::SNAP,
+                ) {
+                    Some(depth) if depth <= MAX_FLOOR_DROP => text.push_str(&format!(
+                        "  portal crossing: p{} z={:.2} (g{gi:02} ref, nbr g{:02})\n",
+                        r.portal,
+                        eye[2] - depth,
+                        r.group
+                    )),
+                    _ => {}
                 }
             }
         }

@@ -128,22 +128,137 @@ pub(crate) fn gate_args(lua: &Lua, args: &MultiValue) -> mlua::Result<bool> {
 /// `0x513530` with a blocked frame verb: once per nesting, `MACRO_ACTION_BLOCKED` with the calling
 /// function under the macro taint, else `ADDON_ACTION_BLOCKED` with the taint and the function.
 pub(crate) fn blocked(lua: &Lua, this: &Table) {
+    feedback(lua, Some(this), false);
+}
+
+/// `0x5191c0` for the kinds tainted code may never run (0 to 5, `0x10`, `0x11`: among them the
+/// macro runner and `StopMacro`): secure code passes, tainted code is refused with the forbidden
+/// feedback (`0x513530`, type 0) and the verb does nothing.
+pub(crate) fn secure_only(lua: &Lua) -> bool {
+    if running() == 0 {
+        return true;
+    }
+    feedback(lua, None, true);
+    false
+}
+
+/// `0x5191c0` for the kinds tainted code may run only while protected actions are allowed
+/// (`0xb` to `0xe`, `0x16`: the raid groups, the macro editors, the binding tables, the action bar
+/// and the equip verbs): secure code always passes, tainted code passes unless protected actions
+/// are barred (`[+0x124c]` clear), where the blocked feedback (`0x513530`, type 2) fires and the
+/// verb does nothing.
+pub(crate) fn lockdown_allows(lua: &Lua) -> bool {
+    if running() == 0 {
+        return true;
+    }
+    let allowed = lua
+        .app_data_ref::<super::ModelCell>()
+        .expect("model app_data")
+        .protected_actions_allowed;
+    if !allowed {
+        feedback(lua, None, false);
+    }
+    allowed
+}
+
+/// One taint event kind (`0x518920`): 1=Global, 2=Execution, 3=Blocked, 4=BlockedInCombat. Only
+/// 3 and 4 are raised: 1 and 2 come from per-value taint, which benilla does not carry (#1228).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaintLogKind {
+    Global,
+    Execution,
+    Blocked,
+    BlockedInCombat,
+}
+
+/// One taint log entry for `Logs\taint.log` (`0x518920`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaintLogEvent {
+    pub kind: TaintLogKind,
+    pub target: String,
+    pub taint: String,
+    pub stack: Vec<String>,
+}
+
+/// Capture Lua call stack contexts for `Logs\taint.log` (`0x518920`).
+fn capture_stack(lua: &Lua, head: &str) -> Vec<String> {
+    let mut stack = vec![head.to_owned()];
+    for level in 1..16 {
+        let frame = lua.inspect_stack(level, |d| {
+            let src = d.source();
+            let what = src.short_src.map(|s| s.into_owned()).unwrap_or_default();
+            let line = d.current_line().unwrap_or(0);
+            let name = d.names().name.map(|s| format!("{s}()")).unwrap_or_default();
+            if what.is_empty() && name.is_empty() {
+                String::new()
+            } else if line > 0 && !name.is_empty() {
+                format!("{what}:{line} {name}")
+            } else if line > 0 {
+                format!("{what}:{line}")
+            } else if !name.is_empty() {
+                name
+            } else {
+                what
+            }
+        });
+        match frame {
+            Some(s) if !s.is_empty() => stack.push(s),
+            Some(_) => {}
+            None => break,
+        }
+    }
+    stack
+}
+
+/// The feedback for the running function, `this` its receiver when it is a method: the `_FORBIDDEN`
+/// pair for type 0, the `_BLOCKED` pair otherwise.
+fn feedback(lua: &Lua, this: Option<&Table>, forbidden: bool) {
     let tag = running();
-    let taint = {
+    let (taint, in_combat, log_on) = {
         let mut model = super::model_mut_of(lua);
         if model.blocked_feedback_showing {
             return;
         }
         model.blocked_feedback_showing = true;
-        name_of(&model, tag).unwrap_or_default()
+        (
+            name_of(&model, tag).unwrap_or_default(),
+            !model.protected_actions_allowed,
+            model.taint_log_on,
+        )
     };
     let function = format!("{}()", current_function(lua, this));
+    if log_on {
+        let log_taint = if taint.is_empty() {
+            "UNKNOWN".to_owned()
+        } else {
+            taint.clone()
+        };
+        let stack = capture_stack(lua, &function);
+        super::model_mut_of(lua).taint_log.push(TaintLogEvent {
+            kind: if in_combat && !forbidden {
+                TaintLogKind::BlockedInCombat
+            } else {
+                TaintLogKind::Blocked
+            },
+            target: function.clone(),
+            taint: log_taint,
+            stack,
+        });
+    }
     if taint == MACRO_TAINT {
-        super::event::fire_global(lua, "MACRO_ACTION_BLOCKED", &[ScriptValue::Str(function)]);
+        let event = match forbidden {
+            true => "MACRO_ACTION_FORBIDDEN",
+            false => "MACRO_ACTION_BLOCKED",
+        };
+        super::event::fire_global(lua, event, &[ScriptValue::Str(function)]);
     } else {
+        let event = match forbidden {
+            true => "ADDON_ACTION_FORBIDDEN",
+            false => "ADDON_ACTION_BLOCKED",
+        };
         super::event::fire_global(
             lua,
-            "ADDON_ACTION_BLOCKED",
+            event,
             &[ScriptValue::Str(taint), ScriptValue::Str(function)],
         );
     }
@@ -152,7 +267,7 @@ pub(crate) fn blocked(lua: &Lua, this: &Table) {
 
 /// `0x817ee0`: the running function's name as its caller spelled it, `Object:name` for a method
 /// call, `UNKNOWN` when the caller gave none.
-fn current_function(lua: &Lua, this: &Table) -> String {
+fn current_function(lua: &Lua, this: Option<&Table>) -> String {
     let named = lua.inspect_stack(0, |d| {
         let n = d.names();
         (
@@ -160,8 +275,8 @@ fn current_function(lua: &Lua, this: &Table) -> String {
             n.name_what.is_some_and(|w| w == "method"),
         )
     });
-    match named {
-        Some((Some(name), true)) => {
+    match (named, this) {
+        (Some((Some(name), true)), Some(this)) => {
             let object = this
                 .get::<mlua::Function>("GetName")
                 .and_then(|f| f.call::<Option<String>>(this.clone()))
@@ -170,7 +285,7 @@ fn current_function(lua: &Lua, this: &Table) -> String {
                 .unwrap_or_else(|| "<unnamed>".to_string());
             format!("{object}:{name}")
         }
-        Some((Some(name), false)) => name,
+        (Some((Some(name), _)), _) => name,
         _ => "UNKNOWN".to_string(),
     }
 }
@@ -491,6 +606,29 @@ mod tests {
         );
     }
 
+    /// With `taintLog` off a refusal queues nothing for the log; on, it queues the in-combat kind
+    /// with the refused function and the addon's name (`0x518920`).
+    #[test]
+    fn a_refusal_is_queued_for_the_taint_log_only_while_it_is_on() {
+        let mut s = script();
+        s.with_addon_owner("TaintTest", || s.run("Header:SetScale(2)"))
+            .unwrap();
+        assert!(s.take_taint_log_events().is_empty());
+
+        s.set_taint_log(true);
+        s.with_addon_owner("TaintTest", || s.run("Header:SetScale(3)"))
+            .unwrap();
+        let events = s.take_taint_log_events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].kind, super::TaintLogKind::BlockedInCombat);
+        assert_eq!(events[0].taint, "TaintTest");
+        assert_eq!(events[0].target, "Header:SetScale()");
+        assert_eq!(
+            events[0].stack.first().map(String::as_str),
+            Some("Header:SetScale()")
+        );
+    }
+
     #[test]
     fn attribute_changes_follow_the_gate_or_a_secure_allowance() {
         let s = script();
@@ -512,5 +650,70 @@ mod tests {
                 .unwrap(),
             Some(2)
         );
+    }
+    /// The world frame's unit lookup on its mouse focus (`0x4fa147`-`0x4fa21d`): only an
+    /// explicitly protected focus is asked (`0x4fa151`), with the running macro or binding's
+    /// button (`[0xbeaf48]`, `0x4fa1d2`), and the answer counts as a string (`0x4fa1f5`) from a run
+    /// that stayed secure (`0x4fa201`) naming a unit token (`0x4fa211`).
+    #[test]
+    fn the_mouse_focus_names_its_unit_only_from_a_secure_lookup() {
+        const ME: u64 = 0x10;
+        let mut s = script();
+        s.set_screen_size(800.0, 600.0);
+        s.set_unit_guids(&crate::script::UnitGuids {
+            player: ME,
+            ..Default::default()
+        });
+        s.run(
+            r#"
+            Asked = {}
+            function SecureButton_GetModifiedUnit(self, button)
+                Asked[#Asked + 1] = self:GetName() .. "|" .. tostring(button)
+                return Answer
+            end
+            Header:SetWidth(100) Header:SetHeight(100) Header:EnableMouse(true)
+            Plain:ClearAllPoints() Plain:SetPoint("TOPLEFT", 0, 0)
+            Plain:SetWidth(100) Plain:SetHeight(100) Plain:EnableMouse(true)
+            "#,
+        )
+        .unwrap();
+        s.resolve();
+        let asked = |s: &UiScript| s.eval::<Vec<String>>("return Asked").unwrap();
+
+        // An unprotected focus is never asked.
+        s.mouse_move(50.0, 550.0);
+        assert_eq!(
+            s.eval::<String>("return GetMouseFocus():GetName()")
+                .unwrap(),
+            "Plain"
+        );
+        s.run(r#"Answer = "player""#).unwrap();
+        assert_eq!(s.mouse_focus_unit(), None);
+        assert!(asked(&s).is_empty());
+
+        // The protected focus is, and its token resolves.
+        s.mouse_move(400.0, 300.0);
+        assert_eq!(
+            s.eval::<String>("return GetMouseFocus():GetName()")
+                .unwrap(),
+            "Header"
+        );
+        assert_eq!(s.mouse_focus_unit(), Some(Some(ME)));
+        assert_eq!(asked(&s), ["Header|nil"]);
+        // A token naming nobody is still a hit; no string, or no unit token, is none.
+        s.run(r#"Answer = "target""#).unwrap();
+        assert_eq!(s.mouse_focus_unit(), Some(None));
+        s.run("Answer = nil").unwrap();
+        assert_eq!(s.mouse_focus_unit(), None);
+        s.run(r#"Answer = "no such unit""#).unwrap();
+        assert_eq!(s.mouse_focus_unit(), None);
+
+        // A lookup an addon replaced runs tainted, and its answer is dropped.
+        s.with_addon_owner("TaintTest", || {
+            s.run(r#"function SecureButton_GetModifiedUnit() return "player" end"#)
+        })
+        .unwrap();
+        assert_eq!(s.mouse_focus_unit(), None);
+        assert_eq!(s.eval::<Option<i64>>("return issecure()").unwrap(), Some(1));
     }
 }

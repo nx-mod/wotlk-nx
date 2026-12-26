@@ -35,7 +35,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                     .app_data_ref::<crate::script::ModelCell>()
                     .expect("model app_data");
                 // Repair mode and the targeting arm move the base.
-                if model.spell_targeting || model.repair_mode {
+                if super::spellbook::targeting().active || super::merchant::repair_mode(&model) {
                     return Ok(());
                 }
             }
@@ -46,10 +46,11 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let sellable = usize::try_from(slot0 + 1)
                 .ok()
                 .and_then(|slot| model.inv_slot("player", slot))
-                .is_some_and(|v| v.item_id != 0 && !v.locked);
+                .is_some_and(|v| v.item_id != 0)
+                && !u32::try_from(slot0 + 1)
+                    .is_ok_and(|id| super::cursor::doll::is_inventory_item_locked(&model, id));
             if sellable {
-                model.ui_cursor = Some(UiCursorMode::Buy);
-                model.ui_cursor_dirty = true;
+                super::container::write_cursor(&mut model, Some(UiCursorMode::Buy));
             }
             Ok(())
         })?,
@@ -100,10 +101,14 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "UpdateInventoryAlertStatus",
         lua.create_function(|lua, ()| {
+            let (changed, tutorials) =
+                recompute_inventory_alerts(&mut crate::script::model_mut_of(lua));
+            for id in tutorials {
+                super::tutorial::trigger(lua, id);
+            }
             let mut model = crate::script::model_mut_of(lua);
-            let changed = recompute_inventory_alerts(&mut model);
             for event in alert_events(changed) {
-                model.pending_events.push((event.to_string(), Vec::new()));
+                model.raise(event, Vec::new());
             }
             Ok(MultiValue::new())
         })?,
@@ -234,14 +239,15 @@ mod tests {
             0
         );
 
-        // A slot the reader refuses returns, and a name is its row number read 0-based.
+        // A slot the reader refuses returns, and a name reads the slot it names (12340 the slot
+        // after, `0x5e7c9e`, docs/DEVIATIONS.md): the back is empty, the main hand worn.
         s.run("ResetCursor()").unwrap();
-        for refused in ["24", "39", "75", "119", "-1", "'MainHandSlot'"] {
+        for refused in ["24", "39", "75", "119", "-1", "'BackSlot'"] {
             s.run(&format!("ShowInventorySellCursor({refused})"))
                 .unwrap();
             assert_eq!(s.ui_cursor(), None, "{refused}");
         }
-        s.run("ShowInventorySellCursor('BackSlot')").unwrap();
+        s.run("ShowInventorySellCursor('MainHandSlot')").unwrap();
         assert_eq!(s.ui_cursor(), Some(UiCursorMode::Buy));
     }
 

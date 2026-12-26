@@ -395,7 +395,8 @@ pub struct VisualKit {
     pub id: u32,
     /// Column 1: played in place of column 2 at a precast play, `None` for the data's -1 (`0x73b1f4`).
     pub start_anim: Option<u16>,
-    /// Column 2: the `AnimationData.dbc` id played on the unit.
+    /// Column 2: the `AnimationData.dbc` id played on the unit, 0 being Stand; `None` for the
+    /// data's -1 (`0x73b216`, `0x724ac5`, `0x71e9e5`).
     pub anim_id: Option<u16>,
     /// Columns 1 and 2 are not both 0, -1 included: as a precast kit, its cast's end re-picks the
     /// caster's base (`0x7fec68`).
@@ -864,7 +865,7 @@ fn parse_kits(bytes: &[u8]) -> Result<HashMap<u32, VisualKit>> {
     for r in set.records() {
         let Some(id) = u32_at(r, 0) else { continue };
         let start_anim = i32_at(r, 1).and_then(|a| u16::try_from(a).ok());
-        let anim_id = u32_at(r, 2).and_then(some_unless_none).map(|a| a as u16);
+        let anim_id = i32_at(r, 2).and_then(|a| u16::try_from(a).ok());
         let rearms_base = i32_at(r, 1).unwrap_or(0) != 0 || i32_at(r, 2).unwrap_or(0) != 0;
         let sound = u32_at(r, 15).and_then(some_unless_none);
         let mut effect_slots = [None; 9];

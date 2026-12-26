@@ -17,8 +17,13 @@ use bevy::mesh::MeshTag;
 use bevy::prelude::*;
 
 use crate::interior::{classify_entity_interior, InteriorLit};
-use crate::mesh_tag::{exterior_payload, shade_of, with_shade, InteriorProbePayload};
+use crate::mesh_tag::{
+    exterior_payload, shade_of, unit_light_of, with_shade, with_unit_light, InteriorProbePayload,
+};
 use crate::terrain_stream::{doodad_ground_shade, ShadeResolve, TerrainStreamer};
+
+#[cfg(feature = "dev")]
+pub(crate) mod census;
 
 /// The rate of `t` (0 = intensity 2.5, 1 = 0.5): the reference's linear step, 3.3333 intensity
 /// units/s over the mix's 2.0-wide span.
@@ -34,9 +39,9 @@ const AMBIENT_RAMP_PER_SEC: f32 = 2.0;
 /// `[+0xc] & 2` interior gate). The unregistered fallback's ×1.0 is another law.
 const DAYNIGHT_T: f32 = 0.75;
 
-/// Deviation: the lit outdoor target is intensity 1.0, not the reference's 2.5, because
-/// `wow_model.wgsl` caps the intensity at 1.0 (`min(I, 1)`) and a chase through the capped span
-/// would stall unseen. Back to 0.0 together with lifting that cap.
+/// The lit outdoor target, intensity 1.0. The reference aims at 2.5 (`0x7a1e72`) and holds the
+/// intensity at 1 after every step (`0x7a2032`), so a node leaving a shadow stops at 1.0 and starts
+/// back down from there; aiming past the cap here would stall the next chase.
 const LIT_T: f32 = 0.75;
 
 /// The settled-ramp epsilon on `t` and each ambient channel, under half a byte.
@@ -69,9 +74,9 @@ pub struct GroundShade {
     pub(crate) ambient_target: Vec3,
     /// The last target `WOW_INTERIOR_LOG` printed; starts off-scale so the first one prints.
     logged_target: f32,
-    /// The byte the walk last pushed to the parts; while it matches and no other lane rewrote a
-    /// tag, the walk is skipped. `None` when fresh or hidden, so a wake re-asserts.
-    asserted: Option<u8>,
+    /// The byte and unit bit the walk last pushed to the parts; while they match and no other lane
+    /// rewrote a tag, the walk is skipped. `None` when fresh or hidden, so a wake re-asserts.
+    asserted: Option<(u8, bool)>,
 }
 
 impl Default for GroundShade {
@@ -168,68 +173,102 @@ pub(crate) fn detect_shade_reclaims(
     }
 }
 
-/// `WOW_SHADE_CENSUS=<secs>` (unparseable: 5): a periodic count of the [`DoodadDefLit`] parts and
-/// of the tagged parts under a shade root, the marked ones among them.
-fn shade_census_every() -> Option<f32> {
-    static EVERY: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
-    *EVERY.get_or_init(|| {
-        std::env::var("WOW_SHADE_CENSUS")
-            .ok()
-            .map(|v| v.parse().unwrap_or(5.0))
-    })
-}
-
-/// The `WOW_SHADE_CENSUS` printer.
-fn census_shade_marks(
-    marked: Query<(), With<DoodadDefLit>>,
-    roots: Query<Entity, With<GroundShade>>,
-    children: Query<&Children>,
-    tagged: Query<(), With<MeshTag>>,
-    time: Res<Time>,
-    mut next: Local<f32>,
-) {
-    let Some(every) = shade_census_every() else {
-        return;
-    };
-    let now = time.elapsed_secs();
-    if now < *next {
-        return;
-    }
-    *next = now + every;
-    let mut under_roots = 0usize;
-    let mut marked_under_roots = 0usize;
-    for r in &roots {
-        for e in children.iter_descendants(r) {
-            if tagged.get(e).is_ok() {
-                under_roots += 1;
-                if marked.get(e).is_ok() {
-                    marked_under_roots += 1;
-                }
-            }
-        }
-    }
-    info!(
-        "shade-census: DoodadDefLit total {} | tagged parts under a shade root {under_roots}, of which marked {marked_under_roots}",
-        marked.iter().count(),
-    );
-}
-
 pub(crate) struct EntityShadePlugin;
 
 impl Plugin for EntityShadePlugin {
     fn build(&self, app: &mut App) {
         // After the classifier, whose exterior reclaim writes shade byte 0 the same frame this
-        // re-asserts; the detector sits between them to see the reclaim that frame.
+        // re-asserts; the detector sits between them to see the reclaim that frame. A unit's
+        // world-object update samples its shade (`0x7a06a0` at `0x7a1e44`, inside `0x780240` at
+        // `0x7804e9`) ahead of the scene render (`0x79a870`), the sorted models (`0x793450` at
+        // `0x79ab2f`) and the time advance (`0x81c9c0` at `0x79ac08`), reading the root's last
+        // cull (`crate::scene_list::SceneKept`).
         app.init_resource::<ShadeDirtyRoots>().add_systems(
             Update,
-            (
-                detect_shade_reclaims,
-                update_ground_shade,
-                census_shade_marks,
-            )
+            (detect_shade_reclaims, update_ground_shade)
                 .chain()
-                .after(classify_entity_interior),
+                .after(classify_entity_interior)
+                .after(crate::model_fade::apply_despawn_fade)
+                // The objects' display (`0x4d4b30` at `0x4faa74`).
+                .in_set(crate::schedule::WorldWork::Update),
         );
+        app.add_systems(
+            PostUpdate,
+            shade_kept_again
+                // Between the scene's culls, which the time advance follows, and the animate
+                // (`0x81c9c0` at `0x79ac08`, `0x821a20` at `0x79ac13`).
+                .in_set(crate::schedule::WorldWork::Scene)
+                .after(crate::schedule::SceneModels)
+                .after(bevy::app::AnimationSystems)
+                .before(crate::schedule::ModelAlphaSet),
+        );
+    }
+}
+
+/// A part's tag and what decides its shade payload. A fading part is walked (shade and fade own
+/// disjoint fields); a probe-slot one is not.
+type ShadedPart = (
+    &'static mut MeshTag,
+    Option<&'static InteriorLit>,
+    Has<InteriorProbePayload>,
+    Has<DoodadDefLit>,
+);
+
+/// Writes a root's byte and unit bit on every part below it, held items on deeper joints included,
+/// on a change.
+fn write_parts(
+    root: Entity,
+    (byte, is_unit): (u8, bool),
+    children: &Query<&Children>,
+    parts: &mut Query<ShadedPart, Without<crate::billboard::BillboardCard>>,
+) {
+    for part in children.iter_descendants(root) {
+        let Ok((mut tag, lit, own_probe, own_def)) = parts.get_mut(part) else {
+            continue;
+        };
+        // A WMO doodad prop, lit by its own def, is in this tree only to ride a transport.
+        if own_def {
+            continue;
+        }
+        // `None`: this part's bits 6..=18 hold a probe slot.
+        let Some(ext) = exterior_payload(lit.is_some_and(InteriorLit::is_bake), own_probe) else {
+            continue;
+        };
+        if shade_of(tag.0, ext) != byte {
+            tag.0 = with_shade(tag.0, byte, ext);
+        }
+        if unit_light_of(tag.0, ext) != is_unit {
+            tag.0 = with_unit_light(tag.0, is_unit, ext);
+        }
+    }
+}
+
+/// Gives the parts of a body this frame's cull keeps again the byte its node reached while it was
+/// left out, for this frame's draw: 12340 samples the shade in every world object update
+/// (`0x7a06a0` at `0x7a1e44`), culled or not.
+#[allow(clippy::type_complexity)]
+fn shade_kept_again(
+    mut roots: Query<
+        (
+            Entity,
+            &mut GroundShade,
+            Option<&crate::world_unit::WorldUnit>,
+        ),
+        Or<(Changed<crate::scene_list::SceneKept>, Changed<Visibility>)>,
+    >,
+    scene: crate::scene_draw::SceneShown,
+    children: Query<&Children>,
+    mut parts: Query<ShadedPart, Without<crate::billboard::BillboardCard>>,
+) {
+    for (root, mut shade, unit) in &mut roots {
+        if !shade.sampled || !scene.drawn(root) {
+            continue;
+        }
+        let stamp = (shade_byte(shade.t), unit.is_some_and(|u| u.character_light));
+        if shade.asserted != Some(stamp) {
+            shade.asserted = Some(stamp);
+            write_parts(root, stamp, &children, &mut parts);
+        }
     }
 }
 
@@ -241,23 +280,14 @@ pub(crate) fn update_ground_shade(
     adt_tiles: Res<Assets<AdtTile>>,
     mut roots: Query<(
         Entity,
-        &GlobalTransform,
+        Ref<GlobalTransform>,
         &mut GroundShade,
         Option<&crate::world_unit::ViewerUnit>,
-        // The election's verdict; `Option`, since a fixed doodad's shade root has no `Visibility`.
-        Option<&Visibility>,
+        // A unit body's parts carry the unit bit, its ambient taking the character ambient.
+        Option<&crate::world_unit::WorldUnit>,
     )>,
     children: Query<&Children>,
-    // A fading part is walked (shade and fade own disjoint fields); a probe-slot one is not.
-    mut parts: Query<
-        (
-            &mut MeshTag,
-            Option<&InteriorLit>,
-            Has<InteriorProbePayload>,
-            Has<DoodadDefLit>,
-        ),
-        Without<crate::billboard::BillboardCard>,
-    >,
+    mut parts: Query<ShadedPart, Without<crate::billboard::BillboardCard>>,
     // Cards are world roots the walk cannot reach; each resolves up from its owner instead.
     mut cards: Query<
         (
@@ -271,13 +301,17 @@ pub(crate) fn update_ground_shade(
         Without<crate::model_render::park::ParkedMesh>,
     >,
     mut unparked_cards: RemovedComponents<crate::model_render::park::ParkedMesh>,
-    // Each shaded root's byte, kept across frames (entity ids are generational).
-    mut root_shade: Local<bevy::ecs::entity::EntityHashMap<u8>>,
+    // Each shaded root's byte and unit bit, kept across frames (entity ids are generational).
+    mut root_shade: Local<bevy::ecs::entity::EntityHashMap<(u8, bool)>>,
     // The card pass's up-walk: a card can follow a deep joint, which is not a shade root.
     child_of: Query<&ChildOf>,
+    mut woke_buf: Local<bevy::ecs::entity::EntityHashSet>,
     dirty_roots: Res<ShadeDirtyRoots>,
     shadow_quality: Option<Res<crate::ext_shadow::ExtShadowQuality>>,
     mut self_log: Local<f32>,
+    scene: crate::scene_draw::SceneShown,
+    // A root spawned this frame, sampled where it stands ([`crate::interior::placed_now`]).
+    placer: bevy::transform::helper::TransformHelper,
 ) {
     let Some(streamer) = streamer else {
         return;
@@ -287,7 +321,11 @@ pub(crate) fn update_ground_shade(
     let ambient_step = AMBIENT_RAMP_PER_SEC * time.delta_secs();
     // A root's byte moved (or first landed) this frame: every card re-resolves.
     let mut bytes_moved = false;
-    for (root, gt, mut shade, is_self, root_vis) in &mut roots {
+    for (root, gt, mut shade, is_self, unit) in &mut roots {
+        // Hidden, or left out by the last scene cull.
+        let hidden = !scene.drawn(root);
+        let gt = crate::interior::placed_now(root, &gt, &placer);
+        let is_unit = unit.is_some_and(|u| u.character_light);
         if shade.maps_lit != maps_lit {
             shade.maps_lit = maps_lit;
         }
@@ -295,7 +333,6 @@ pub(crate) fn update_ground_shade(
         // nothing below would change, so the row is left unmarked (a city holds ~750 roots).
         {
             let s = &*shade;
-            let hidden = root_vis.is_some_and(|v| *v == Visibility::Hidden);
             if s.sampled
                 && gt.translation().distance_squared(s.last_pos) < RESAMPLE_DIST_SQ
                 && s.t == s.effective_target()
@@ -303,7 +340,7 @@ pub(crate) fn update_ground_shade(
                 && if hidden {
                     s.asserted.is_none()
                 } else {
-                    s.asserted == Some(shade_byte(s.t)) && !dirty_roots.0.contains(&root)
+                    s.asserted == Some((shade_byte(s.t), is_unit)) && !dirty_roots.0.contains(&root)
                 }
                 && !(is_self.is_some() && interior_log_enabled())
             {
@@ -372,48 +409,33 @@ pub(crate) fn update_ground_shade(
             ramp_toward(a.z, at.z, ambient_step),
         );
         let byte = shade_byte(shade.t);
+        let stamp = (byte, is_unit);
         // Before the hidden skip: a hidden body's card must still find its root here.
-        if root_shade.get(&root) != Some(&byte) {
+        if root_shade.get(&root) != Some(&stamp) {
             bytes_moved = true;
-            root_shade.insert(root, byte);
+            root_shade.insert(root, stamp);
         }
-        // A hidden root skips the walk; its ramps kept stepping, and the cleared `asserted` makes
-        // the wake frame's walk unconditional.
-        if root_vis.is_some_and(|v| *v == Visibility::Hidden) {
+        // A hidden or culled root skips the walk; its ramps kept stepping, and the cleared `asserted`
+        // makes the wake frame's walk unconditional.
+        if hidden {
             shade.asserted = None;
             continue;
         }
         // Settled: every part already carries this byte and no other lane rewrote a tag since.
-        if shade.asserted == Some(byte) && !dirty_roots.0.contains(&root) {
+        if shade.asserted == Some(stamp) && !dirty_roots.0.contains(&root) {
             continue;
         }
-        shade.asserted = Some(byte);
-        // Every part below the root, held items on deeper joints included, written on a change.
-        for part in children.iter_descendants(root) {
-            let Ok((mut tag, lit, own_probe, own_def)) = parts.get_mut(part) else {
-                continue;
-            };
-            // A WMO doodad prop, lit by its own def, is in this tree only to ride a transport.
-            if own_def {
-                continue;
-            }
-            // `None`: this part's bits 6..=18 hold a probe slot.
-            let Some(ext) = exterior_payload(lit.is_some_and(InteriorLit::is_bake), own_probe)
-            else {
-                continue;
-            };
-            if shade_of(tag.0, ext) != byte {
-                tag.0 = with_shade(tag.0, byte, ext);
-            }
-        }
+        shade.asserted = Some(stamp);
+        write_parts(root, stamp, &children, &mut parts);
     }
     // The cards: the reference shades every batch of an object through one node, so a card takes
     // the nearest shaded root above its owner (on a mounted unit, the mount's).
-    let woke: bevy::ecs::entity::EntityHashSet = unparked_cards.read().collect();
+    woke_buf.clear();
+    woke_buf.extend(unparked_cards.read());
     for (entity, card, mut tag, lit, own_probe, own_def) in &mut cards {
         // With no root byte moved, only a card re-placed, re-tagged or unparked since can be off
         // its byte.
-        if !bytes_moved && !card.is_changed() && !tag.is_changed() && !woke.contains(&entity) {
+        if !bytes_moved && !card.is_changed() && !tag.is_changed() && !woke_buf.contains(&entity) {
             continue;
         }
         // As in the walk: walking up, a prop's card would reach a host that does not light it.
@@ -423,11 +445,14 @@ pub(crate) fn update_ground_shade(
         let Some(ext) = exterior_payload(lit.is_some_and(InteriorLit::is_bake), own_probe) else {
             continue;
         };
-        let Some(byte) = card_root_shade(&root_shade, &child_of, card.follows()) else {
+        let Some((byte, is_unit)) = card_root_shade(&root_shade, &child_of, card.follows()) else {
             continue; // a fixed terrain doodad's card: its shade rides the material selector
         };
         if shade_of(tag.0, ext) != byte {
             tag.0 = with_shade(tag.0, byte, ext);
+        }
+        if unit_light_of(tag.0, ext) != is_unit {
+            tag.0 = with_unit_light(tag.0, is_unit, ext);
         }
     }
 }
@@ -437,16 +462,16 @@ fn shade_byte(t: f32) -> u8 {
     (t * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
-/// The byte of the nearest shaded root at or above `follows`, the owner itself first.
+/// The byte and unit bit of the nearest shaded root at or above `follows`, the owner itself first.
 fn card_root_shade(
-    root_shade: &bevy::ecs::entity::EntityHashMap<u8>,
+    root_shade: &bevy::ecs::entity::EntityHashMap<(u8, bool)>,
     child_of: &Query<&ChildOf>,
     follows: Option<Entity>,
-) -> Option<u8> {
+) -> Option<(u8, bool)> {
     let mut node = follows?;
     loop {
-        if let Some(&byte) = root_shade.get(&node) {
-            return Some(byte);
+        if let Some(&stamp) = root_shade.get(&node) {
+            return Some(stamp);
         }
         node = child_of.get(node).ok()?.parent();
     }
@@ -475,8 +500,65 @@ mod tests {
 
     /// Run the card resolve against a world's live `ChildOf` topology.
     fn resolve(world: &mut World, map: &EntityHashMap<u8>, follows: Option<Entity>) -> Option<u8> {
+        let stamps: EntityHashMap<(u8, bool)> =
+            map.iter().map(|(&e, &b)| (e, (b, false))).collect();
         let mut state: SystemState<Query<&ChildOf>> = SystemState::new(world);
-        card_root_shade(map, &state.get(world), follows)
+        card_root_shade(&stamps, &state.get(world), follows).map(|(byte, _)| byte)
+    }
+
+    /// A unit body's parts and cards carry the unit bit; a GameObject's do not, and a unit that
+    /// stops being one has it cleared.
+    #[test]
+    fn a_unit_bodys_parts_and_cards_carry_the_unit_bit() {
+        let mut world = World::new();
+        world.init_resource::<Time>();
+        world.init_resource::<TerrainStreamer>();
+        world.init_resource::<Assets<AdtTile>>();
+        world.init_resource::<ShadeDirtyRoots>();
+        let body = |character_light| crate::world_unit::WorldUnit {
+            wades: character_light,
+            character_light,
+            scale: 1.0,
+            height: 2.0,
+            bound: None,
+            link: None,
+            head_links: false,
+        };
+        let shaded = || GroundShade {
+            sampled: true,
+            ..GroundShade::default()
+        };
+        let unit = world
+            .spawn((GlobalTransform::default(), shaded(), body(true)))
+            .id();
+        let chest = world
+            .spawn((GlobalTransform::default(), shaded(), body(false)))
+            .id();
+        let unit_part = world.spawn((MeshTag(0), ChildOf(unit))).id();
+        let chest_part = world.spawn((MeshTag(0), ChildOf(chest))).id();
+        let card = world
+            .spawn((
+                crate::billboard::BillboardCard::frame_following(
+                    benilla_formats::BillboardKind::Spherical,
+                    Vec3::ZERO,
+                    unit,
+                ),
+                MeshTag(0),
+            ))
+            .id();
+        let mut sys = IntoSystem::into_system(update_ground_shade);
+        sys.initialize(&mut world);
+        sys.run((), &mut world).unwrap();
+        let ext = exterior_payload(false, false).unwrap();
+        let bit = |w: &World, e| unit_light_of(w.get::<MeshTag>(e).unwrap().0, ext);
+        assert!(bit(&world, unit_part) && bit(&world, card));
+        assert!(
+            !bit(&world, chest_part),
+            "a GameObject takes the scene ambient"
+        );
+        world.entity_mut(unit).insert(body(false));
+        sys.run((), &mut world).unwrap();
+        assert!(!bit(&world, unit_part) && !bit(&world, card));
     }
 
     #[test]
@@ -593,6 +675,103 @@ mod tests {
         app.world_mut().entity_mut(part).remove::<ParkedMesh>();
         app.update();
         assert!(dirty(&app), "its unpark flags the root");
+    }
+
+    /// A body its last scene cull left out keeps its parts' tags until a cull keeps it, then takes
+    /// the byte its shade reached meanwhile, as a hidden one does.
+    #[test]
+    fn a_culled_bodys_parts_take_its_byte_once_kept() {
+        use crate::scene_list::SceneKept;
+        let mut world = World::new();
+        world.init_resource::<Time>();
+        world.init_resource::<TerrainStreamer>();
+        world.init_resource::<Assets<AdtTile>>();
+        world.init_resource::<ShadeDirtyRoots>();
+        let root = world
+            .spawn((
+                GlobalTransform::default(),
+                Visibility::Inherited,
+                SceneKept(false),
+                GroundShade {
+                    sampled: true,
+                    ..GroundShade::default()
+                },
+            ))
+            .id();
+        let part = world.spawn((MeshTag(0), ChildOf(root))).id();
+        let mut sys = IntoSystem::into_system(update_ground_shade);
+        sys.initialize(&mut world);
+        let ext = exterior_payload(false, false).unwrap();
+        let want = shade_byte(world.get::<GroundShade>(root).unwrap().t);
+        assert_ne!(want, 0, "the root has a byte to give");
+        for _ in 0..3 {
+            sys.run((), &mut world).unwrap();
+        }
+        assert_eq!(world.get::<MeshTag>(part).unwrap().0, 0, "culled: unwalked");
+        assert_eq!(world.get::<GroundShade>(root).unwrap().asserted, None);
+        world.entity_mut(root).insert(SceneKept(true));
+        sys.run((), &mut world).unwrap();
+        assert_eq!(shade_of(world.get::<MeshTag>(part).unwrap().0, ext), want);
+    }
+
+    /// A rider under a mount the culls left out, or under a hidden one, is not drawn either: its
+    /// parts wait for the byte until both let it through.
+    #[test]
+    fn a_body_under_an_undrawn_one_waits_for_its_byte() {
+        use crate::scene_list::SceneKept;
+        let mut world = World::new();
+        let shade = GroundShade {
+            sampled: true,
+            ..GroundShade::default()
+        };
+        let want = shade_byte(shade.t);
+        let mount = world.spawn((Visibility::Inherited, SceneKept(false))).id();
+        let rider = world
+            .spawn((
+                Visibility::Inherited,
+                SceneKept(true),
+                shade,
+                ChildOf(mount),
+            ))
+            .id();
+        let part = world.spawn((MeshTag(0), ChildOf(rider))).id();
+        let mut sys = IntoSystem::into_system(shade_kept_again);
+        sys.initialize(&mut world);
+        let mut tag = |world: &mut World| {
+            world.entity_mut(rider).insert(SceneKept(true));
+            sys.run((), world).unwrap();
+            world.get::<MeshTag>(part).unwrap().0
+        };
+        assert_eq!(tag(&mut world), 0, "the mount is left out");
+        world
+            .entity_mut(mount)
+            .insert((SceneKept(true), Visibility::Hidden));
+        assert_eq!(tag(&mut world), 0, "the mount is hidden");
+        world.entity_mut(mount).insert(Visibility::Inherited);
+        let ext = exterior_payload(false, false).unwrap();
+        assert_eq!(shade_of(tag(&mut world), ext), want);
+    }
+
+    /// The frame a cull keeps a body again draws it under the byte its node reached meanwhile.
+    #[test]
+    fn a_body_kept_again_carries_its_byte_on_that_frame() {
+        use crate::scene_list::SceneKept;
+        let mut world = World::new();
+        let shade = GroundShade {
+            sampled: true,
+            ..GroundShade::default()
+        };
+        let want = shade_byte(shade.t);
+        let root = world.spawn((SceneKept(false), shade)).id();
+        let part = world.spawn((MeshTag(0), ChildOf(root))).id();
+        let mut sys = IntoSystem::into_system(shade_kept_again);
+        sys.initialize(&mut world);
+        sys.run((), &mut world).unwrap();
+        assert_eq!(world.get::<MeshTag>(part).unwrap().0, 0, "left out");
+        world.entity_mut(root).insert(SceneKept(true));
+        sys.run((), &mut world).unwrap();
+        let ext = exterior_payload(false, false).unwrap();
+        assert_eq!(shade_of(world.get::<MeshTag>(part).unwrap().0, ext), want);
     }
 
     /// A parked card is left alone, and its unpark re-resolves it against a byte that moved.

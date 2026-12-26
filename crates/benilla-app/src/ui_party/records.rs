@@ -44,16 +44,6 @@ impl GroupState {
         self.pet_guid_of(member, live, false)
     }
 
-    /// The guid `UNIT_PET` for the owner `member` keys on, party or raid: `CHARM`, else `SUMMON`,
-    /// off the member's descriptor while it is held, else the record's pet guid, with no online
-    /// test. The stats handler's diff fires it on a moved pet guid; a moved status byte sets
-    /// another bit, which is health and power events, and the list's own write of the online bit
-    /// fires nothing. A `partypetN` that appears or vanishes behind the bit is therefore no move of
-    /// this guid.
-    pub(crate) fn pet_edge_guid(&self, member: u64, live: Option<&ObjectFields>) -> Option<u64> {
-        self.pet_guid_of(member, live, false)
-    }
-
     /// The group test a guid-only selection passes (`0x512a30`: party `0x52d310`, then raid
     /// `0x573200`): us, our pet, a member, or a member's pet off its descriptor while held, else its
     /// record while that reads online. `held` is a member's live descriptor.
@@ -66,6 +56,25 @@ impl GroupState {
         guid != 0
             && (own.is_some_and(|(me, fields)| me == guid || fields.unit_pet_guid() == Some(guid))
                 || self.members.iter().any(|m| {
+                    m.guid == guid || self.party_pet_guid(m.guid, held(m.guid)) == Some(guid)
+                }))
+    }
+
+    /// The party test (`0x52d310`): a nonzero `guid` that is us (`me`), our `CHARM` else `SUMMON`
+    /// (`own_pet`), a party slot's member, or that member's pet: `CHARM` else `SUMMON` off its
+    /// descriptor while held, else its record's pet guid while the record reads online
+    /// (`0x52d3d4`). `held` is a member's live descriptor.
+    pub(crate) fn party_names_member_or_pet<'a>(
+        &self,
+        guid: u64,
+        me: Option<u64>,
+        own_pet: Option<u64>,
+        held: impl Fn(u64) -> Option<&'a ObjectFields>,
+    ) -> bool {
+        guid != 0
+            && (me == Some(guid)
+                || own_pet == Some(guid)
+                || self.party_slots().any(|m| {
                     m.guid == guid || self.party_pet_guid(m.guid, held(m.guid)) == Some(guid)
                 }))
     }
@@ -97,6 +106,41 @@ impl GroupState {
             None => self.pet_record(guid).map(|r| &r.pet_auras),
         };
         block.into_iter().flatten().flatten().copied()
+    }
+
+    /// A member record's aura block, its pet's, and its pet guid, as the stats diff compares them
+    /// (`0x6cba60`: bits `0x200` and `0x40000`); empty for no record.
+    pub(crate) fn aura_blocks(&self, guid: u64) -> (Vec<RecordAura>, Vec<RecordAura>, u64) {
+        match self.member_record(guid) {
+            Some(r) => (
+                r.auras.clone().unwrap_or_default(),
+                r.pet_auras.clone().unwrap_or_default(),
+                r.pet_guid.unwrap_or(0),
+            ),
+            None => Default::default(),
+        }
+    }
+
+    /// The raw slots the spell-id checks read for a guid with no live object: its member record
+    /// with the record's online bit, else the pet record naming it.
+    pub(crate) fn roster_aura_slots(&self, guid: u64) -> Option<benilla_ui::script::UnitAuraSlots> {
+        use benilla_ui::script::UnitAuraSlots;
+        let slots = |block: &Option<Vec<RecordAura>>| {
+            block
+                .iter()
+                .flatten()
+                .map(|a| (a.slot, a.spell_id))
+                .collect::<Vec<_>>()
+        };
+        match self.member_record(guid) {
+            Some(r) => Some(UnitAuraSlots::Member {
+                online: r.is_online(),
+                slots: slots(&r.auras),
+            }),
+            None => self
+                .pet_record(guid)
+                .map(|r| UnitAuraSlots::Pet(slots(&r.pet_auras))),
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-#[allow(semicolon_in_expressions_from_non_local_macros)]
+#[allow(semicolon_in_expressions_from_macros)]
 fn main() {
     // wotlk-nx: on Horizon the GLES slot is the deko3d backend (src/deko3d): deko3d.h's inline functions as real ones
     // (bindgen's wrappers in ffi_inline.c), compiled by devkitA64's gcc, and libdeko3d from libnx.

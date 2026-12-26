@@ -6,9 +6,11 @@
 //!   template's `(taxiPathId, moveSpeed, accelRate)` ([`benilla_formats::TransportTimetable`]),
 //!   sampled at `(anchor + elapsed) % period`.
 //! - Type 11 (`TRANSPORT`, elevators and trams): the `TransportAnimation.dbc` keyframe path keyed
-//!   by template entry, at `spawn + R(spawn_quat)·lerp(keyframes, (anchor + elapsed) % period)`
-//!   ([`benilla_formats::elevator_sample`], vmangos does the same in `ElevatorTransport::Update`,
-//!   `Transport.cpp:396`).
+//!   by template entry, at `spawn + R(parent)·lerp(keyframes, (anchor + elapsed) % period)`
+//!   ([`benilla_formats::elevator_sample`], `0x70daa0`), turned by its `TransportRotation.dbc`
+//!   keys where it has two or more ([`benilla_formats::elevator_rotation`], `0x70dc10`). One with
+//!   a non-zero `GAMEOBJECT_LEVEL` does not loop: it runs to a stop its GO state picks and holds
+//!   there ([`benilla_formats::LiftStops`], `0x710640`), as the Ring of Valor's elevators do.
 //!
 //! This module only moves the streamed GameObject; riding keys on [`Transport`], not the drive.
 
@@ -18,8 +20,10 @@ use std::time::Instant;
 
 use avian3d::prelude::{Position, RigidBody, Rotation};
 use benilla_formats::{
-    elevator_period_ms, elevator_sample, load_elevator_paths, load_taxi_path_nodes,
-    ElevatorKeyframe, ElevatorPaths, TaxiPathNodes, TransportSample, TransportTimetable,
+    elevator_period_ms, elevator_rotation, elevator_sample, load_elevator_paths,
+    load_rotation_paths, load_taxi_path_nodes, load_transport_physics, ElevatorKeyframe,
+    ElevatorPaths, LiftStops, RotationKey, RotationPaths, TaxiPathNodes, TransportPhysics,
+    TransportPhysicsTable, TransportSample, TransportTimetable,
 };
 // The collider AABB and collider-tree refresh, run a second time each frame in the chain below.
 use benilla_world::collision::refit_changed_collider_aabbs;
@@ -27,10 +31,13 @@ use bevy::prelude::*;
 
 use crate::go_templates::GameObjectTemplates;
 use crate::net::{Guid, ObjectStore};
+
+mod car_sequence;
 use benilla_assets::{LockRecover, WorldAssets};
 use benilla_world::ride_frame::RideFrame;
 use benilla_world::vis_chain::VisChainOnly;
 use benilla_world::world_map::CurrentMap;
+pub(crate) use car_sequence::CarSequence;
 
 pub(crate) struct TransportPlugin;
 
@@ -44,8 +51,8 @@ impl Plugin for TransportPlugin {
                 setup_taxi_nodes.after(benilla_assets::AssetSet::Open),
             )
             .add_systems(
-                Update,
-                // After the net drain and before input, so the deck is posed before the mover
+                crate::game_loop::IdleWork(crate::game_loop::IdleHandler::Movement),
+                // In the movement idle ahead of our control, so the deck is posed before the mover
                 // reads the world. avian refreshes collider AABBs in `FixedPostUpdate`, before
                 // `Update`, so without this second refit the mover's casts see the deck's
                 // previous-frame box, above its rider after one long frame. It writes no tick
@@ -53,24 +60,27 @@ impl Plugin for TransportPlugin {
                 // collider's box current.
                 (
                     arm_transports,
+                    stamp_transport_hulls,
+                    follow_lift_states,
                     reseek_ridden_transport_at_worldport,
                     tick_transports,
+                    drive_ship_props,
+                    car_sequence::drive_car_sequences,
                     watch_ridden_transport_map,
+                    move_world_object_defs,
                     refit_changed_collider_aabbs::<With<Transport>>,
                     compose_riders,
                     compose_deck_passengers,
                     ground_deck_riders,
                 )
                     .chain()
-                    .after(benilla_world::schedule::WorldStage::Net)
-                    // Before the UI, as the movement idle moves transports (`0x6f14ae`).
-                    .before(crate::ui_script::UiPress)
+                    // The movement idle moves the transports (`0x6f14ae`), ahead of our control.
                     .before(benilla_world::schedule::WorldStage::Input),
             )
             // The ride frame last, after `PlayerControlSet` decides what we stand on; its
             // consumers, the particle and ribbon sims, run in `PostUpdate`.
             .add_systems(
-                Update,
+                crate::game_loop::IdleWork(crate::game_loop::IdleHandler::Movement),
                 stamp_ride_frames.after(crate::player::PlayerControlSet),
             );
     }
@@ -85,6 +95,15 @@ pub(crate) struct TransportAnchor {
     pub(crate) at: Instant,
 }
 
+impl TransportAnchor {
+    /// The transport's clock now: the anchor plus the ms since it landed, wrapping as the
+    /// reference's unsigned ms do (`0x711f20`).
+    fn clock_ms(&self) -> u32 {
+        self.progress_ms
+            .wrapping_add(self.at.elapsed().as_millis() as u32)
+    }
+}
+
 /// A pending type-11 lift, captured off the create block: its keyframe path is keyed by the
 /// template entry, which `OBJECT_FIELD_ENTRY` carries, so no template query is needed.
 #[derive(Component)]
@@ -94,11 +113,13 @@ pub(crate) struct ElevatorSeed {
     pub(crate) entry: u32,
     /// Spawn position (raw WoW coords), from the movement block: no descriptor field holds it.
     pub(crate) base_pos: [f32; 3],
-    /// Spawn facing (WoW radians), the car's constant heading.
+    /// Spawn facing (WoW radians), the car's heading when it has no rotation of its own.
     pub(crate) yaw: f32,
-    /// `GAMEOBJECT_ROTATION`, the spawn quaternion the keyframe offsets rotate through; `None`
-    /// falls back to the pure-yaw quat, which is what spawn rows encode.
+    /// The movement block's own rotation, the car's orientation under two `TransportRotation`
+    /// keys (`0x70dc10`); `None` draws the facing.
     pub(crate) quat: Option<[f32; 4]>,
+    /// `GAMEOBJECT_PARENTROTATION`, the basis its keyframe offsets and rotation keys turn by.
+    pub(crate) parent: [f32; 4],
 }
 
 /// A ticking transport, armed by [`arm_transports`].
@@ -110,10 +131,69 @@ pub(crate) struct Transport {
     was_moving: bool,
 }
 
+/// A transport's hull volume, the root WMO's `MCVP` planes in WoW model axes, stamped once its
+/// visual lands: while a passenger's deck-local position is inside it, leaving the deck (a fall, a
+/// take-off, a swim) keeps them aboard (`0x6ec7b0` refuses the clear through `0x74b5e0`).
+/// `planes: None` is a transport whose hull is not read (an M2 car), which keeps the old rule.
+#[derive(Component, Clone, Debug)]
+#[component(storage = "SparseSet")]
+pub(crate) struct TransportHull {
+    planes: Option<Arc<[[f32; 4]]>>,
+}
+
+impl TransportHull {
+    /// A hull of these planes, or an unread one (`None`), for the ride tests.
+    #[cfg(test)]
+    pub(crate) fn of(planes: Option<Vec<[f32; 4]>>) -> Self {
+        Self {
+            planes: planes.map(Arc::from),
+        }
+    }
+
+    /// Whether a deck-local point (WoW model axes) is inside the hull: outside when any plane
+    /// gives `n·p + d > 0`, and a WMO with no planes holds everything, as `0x7aea10` reads.
+    /// `None` when the hull is unknown.
+    pub(crate) fn contains(&self, p: [f32; 3]) -> Option<bool> {
+        let planes = self.planes.as_ref()?;
+        Some(
+            planes
+                .iter()
+                .all(|n| n[0] * p[0] + n[1] * p[1] + n[2] * p[2] + n[3] <= 0.0),
+        )
+    }
+}
+
+/// Stamp [`TransportHull`] on each armed transport whose visual has landed.
+#[allow(clippy::type_complexity)] // one visit-once filter
+fn stamp_transport_hulls(
+    mut commands: Commands,
+    gameobjects: Option<Res<crate::entities::GameObjects>>,
+    wmos: Res<Assets<benilla_assets::WmoModel>>,
+    pending: Query<
+        (Entity, &crate::net::NetEntity),
+        (
+            With<Transport>,
+            With<crate::entities::VisualAttached>,
+            Without<TransportHull>,
+        ),
+    >,
+) {
+    let Some(gameobjects) = gameobjects else {
+        return;
+    };
+    for (entity, net) in &pending {
+        let planes = net
+            .display_id
+            .and_then(|d| gameobjects.wmo(d, &wmos))
+            .map(|w| Arc::from(w.convex_volume.as_slice()));
+        commands.entity(entity).insert(TransportHull { planes });
+    }
+}
+
 /// The two cycle evaluators; consumers key on [`Transport`], never on the drive.
 enum Drive {
-    /// Type 15: the client-computed taxi-path timetable.
-    Taxi(Arc<TransportTimetable>),
+    /// Type 15: the client-computed taxi-path timetable, rocked by its `TransportPhysics` row.
+    Taxi(Arc<TransportTimetable>, Option<TransportPhysics>),
     /// Type 11: the authored `TransportAnimation` keyframe path.
     Lift(Lift),
 }
@@ -123,11 +203,21 @@ enum Drive {
 /// `CurrentMap` is still the startup seed when lifts arm, so a stamped map would hide them.
 struct Lift {
     frames: Arc<Vec<ElevatorKeyframe>>,
+    /// Its `TransportRotation` keys; empty for a car without.
+    rotations: Arc<Vec<RotationKey>>,
     period_ms: u32,
     base_pos: [f32; 3],
-    quat: [f32; 4],
-    /// Constant rendered heading (wire orientation, WoW radians).
+    /// `GAMEOBJECT_PARENTROTATION`.
+    parent: [f32; 4],
+    /// Its own rotation, drawn under two rotation keys; `None` draws `yaw`.
+    own: Option<[f32; 4]>,
+    /// The wire orientation (WoW radians).
     yaw: f32,
+    /// The stop clock of a car with a non-zero `GAMEOBJECT_LEVEL`; `None` loops the path.
+    stops: Option<LiftStops>,
+    /// The GO state the car shows, `GAMEOBJECT_BYTES_1` byte 0 as last followed (`[GO+0x204]`'s
+    /// role): the old side of the next state edge.
+    state: u32,
 }
 
 impl Transport {
@@ -143,22 +233,60 @@ impl Transport {
     /// Which drive is underneath, for the instruments only (`WOW_LIFT_CENSUS`).
     pub(crate) fn drive_label(&self) -> &'static str {
         match &self.drive {
-            Drive::Taxi(_) => "taxi",
+            Drive::Taxi(..) => "taxi",
             Drive::Lift(_) => "lift",
         }
     }
 
     pub(crate) fn period_ms(&self) -> u32 {
         match &self.drive {
-            Drive::Taxi(t) => t.period_ms,
+            Drive::Taxi(t, _) => t.period_ms,
             Drive::Lift(l) => l.period_ms,
         }
     }
 
-    /// The live cycle position for an anchor, shared by the tick and the rider math.
+    /// The live cycle position for an anchor, shared by the tick and the rider math: the clock
+    /// modulo the period, or a stoppable lift's path time under its GO state (`0x710640`).
     pub(crate) fn cycle_ms(&self, anchor: &TransportAnchor) -> u32 {
+        if let Drive::Lift(Lift {
+            stops: Some(stops),
+            state,
+            ..
+        }) = &self.drive
+        {
+            return stops.sequence_ms(*state, anchor.clock_ms());
+        }
         let progress = u64::from(anchor.progress_ms) + anchor.at.elapsed().as_millis() as u64;
         (progress % u64::from(self.period_ms().max(1))) as u32
+    }
+
+    /// [`Self::cycle_ms`] for the frame's pose: a stoppable lift also ends a turn that has run
+    /// out (`0x7106d0`).
+    fn step_cycle_ms(&mut self, anchor: &TransportAnchor) -> u32 {
+        if let Drive::Lift(Lift {
+            stops: Some(stops),
+            state,
+            ..
+        }) = &mut self.drive
+        {
+            return stops.settle(*state, anchor.clock_ms());
+        }
+        self.cycle_ms(anchor)
+    }
+
+    /// The GO state moved: a stoppable lift takes the edge at the clock's now, against the state
+    /// it last showed, and only a real change (`0x711050` -> `0x710820`).
+    fn follow_state(&mut self, new: u32, anchor: &TransportAnchor) {
+        let Drive::Lift(lift) = &mut self.drive else {
+            return;
+        };
+        let old = std::mem::replace(&mut lift.state, new);
+        if old == new {
+            return;
+        }
+        if let Some(stops) = &mut lift.stops {
+            stops.state_changed(old, new, anchor.clock_ms());
+        }
     }
 
     /// Re-anchor the clock to the head of `map_id`'s leg unless the cycle is already on that map;
@@ -169,19 +297,19 @@ impl Transport {
         anchor: &mut TransportAnchor,
         map_id: u32,
     ) -> Option<(TransportSample, Option<u32>)> {
-        let Drive::Taxi(t) = &self.drive else {
+        let Drive::Taxi(t, _) = &self.drive else {
             return None;
         };
         let cycle = self.cycle_ms(anchor);
         // Already there: seeking would rewind to the leg's head and jerk the deck backwards.
-        let here = t.sample(cycle);
+        let here = self.sample(cycle, map_id);
         if here.map == map_id {
             return Some((here, None));
         }
         let target = t.first_cycle_on_map(cycle, map_id)?;
         anchor.progress_ms = target;
         anchor.at = Instant::now();
-        Some((t.sample(target), Some(target)))
+        Some((self.sample(target, map_id), Some(target)))
     }
 
     /// Whether any leg of the cycle lies on `map_id`, the cross-map worldport's spare predicate. A
@@ -189,7 +317,7 @@ impl Transport {
     /// (`SendInitTransports`), so a lift despawns and streams back like any object.
     pub(crate) fn touches_map(&self, map_id: u32) -> bool {
         match &self.drive {
-            Drive::Taxi(t) => t.touches_map(map_id),
+            Drive::Taxi(t, _) => t.touches_map(map_id),
             Drive::Lift(_) => false,
         }
     }
@@ -198,16 +326,51 @@ impl Transport {
     /// knows each leg's map), a lift reports it, as a type-11 exists only on the viewer's map.
     fn sample(&self, cycle_ms: u32, here: u32) -> TransportSample {
         match &self.drive {
-            Drive::Taxi(t) => t.sample(cycle_ms),
+            Drive::Taxi(t, None) => t.sample(cycle_ms),
+            Drive::Taxi(t, Some(physics)) => t.sample_rocked(cycle_ms, physics),
             Drive::Lift(l) => {
-                let (pos, moving) = elevator_sample(&l.frames, l.base_pos, l.quat, cycle_ms);
+                let (pos, moving) = elevator_sample(&l.frames, l.base_pos, l.parent, cycle_ms);
+                // A stopped car sits on a keyframe span that moves; its clock knows it rests.
+                let moving = moving && l.stops.is_none_or(|s| s.moving(cycle_ms));
+                let rotation =
+                    elevator_rotation(&l.rotations, l.period_ms, l.parent, cycle_ms).or(l.own);
                 TransportSample {
                     map: here,
                     pos,
                     heading: l.yaw,
+                    rotation,
                     moving,
+                    // A lift's props keep their own arm; only a ship path hands one out.
+                    sequence: benilla_formats::SHIP_STAND,
                 }
             }
+        }
+    }
+
+    /// The ship state a boat hands its props this frame (`0x7134a0`), `None` for a lift or a boat
+    /// on another map's leg, where the reference returns before setting it.
+    pub(crate) fn ship_sequence(&self, anchor: &TransportAnchor, here: u32) -> Option<u16> {
+        let Drive::Taxi(t, _) = &self.drive else {
+            return None;
+        };
+        let sample = t.sample(self.cycle_ms(anchor));
+        (sample.map == here).then_some(sample.sequence)
+    }
+
+    /// The sequence a type-11 car's model plays at the cycle's span (`0x70daa0`), `None` for a
+    /// boat or a path of one keyframe.
+    pub(crate) fn car_sequence(&self, anchor: &TransportAnchor) -> Option<u16> {
+        let Drive::Lift(lift) = &self.drive else {
+            return None;
+        };
+        benilla_formats::elevator_sequence(&lift.frames, self.cycle_ms(anchor))
+    }
+
+    /// The reference's ship-path leg the cycle is on, for a type 15 (`0x7f82b0`); a lift has none.
+    pub(crate) fn ship_leg_at(&self, anchor: &TransportAnchor) -> Option<u32> {
+        match &self.drive {
+            Drive::Taxi(t, _) => Some(t.ship_leg(self.cycle_ms(anchor))),
+            Drive::Lift(_) => None,
         }
     }
 
@@ -225,6 +388,11 @@ struct Timetables {
     built: HashMap<(u32, u32), Option<Arc<TransportTimetable>>>,
     elevators: Option<ElevatorPaths>,
     lifts: HashMap<u32, Arc<Vec<ElevatorKeyframe>>>,
+    /// `TransportPhysics.dbc`; without it every ship sails level.
+    physics: Option<TransportPhysicsTable>,
+    /// `TransportRotation.dbc`; without it every car keeps its own rotation.
+    rotations: Option<RotationPaths>,
+    turns: HashMap<u32, Arc<Vec<RotationKey>>>,
 }
 
 fn setup_taxi_nodes(mut timetables: ResMut<Timetables>, world_assets: Option<Res<WorldAssets>>) {
@@ -248,6 +416,20 @@ fn setup_taxi_nodes(mut timetables: ResMut<Timetables>, world_assets: Option<Res
         // Without keyframes cars stay at their spawn point.
         Err(e) => warn!("TransportAnimation unavailable, lifts stay put: {e:#}"),
     }
+    match load_transport_physics(&mut chain) {
+        Ok(physics) => {
+            info!("transport physics: {} rows", physics.len());
+            timetables.physics = Some(physics);
+        }
+        Err(e) => warn!("TransportPhysics unavailable, ships sail level: {e:#}"),
+    }
+    match load_rotation_paths(&mut chain) {
+        Ok(rotations) => {
+            info!("transport rotations: {} turning cars", rotations.len());
+            timetables.rotations = Some(rotations);
+        }
+        Err(e) => warn!("TransportRotation unavailable, cars keep their spawn rotation: {e:#}"),
+    }
 }
 
 /// Arm anchored GameObjects: a boat once its template's taxi tuple lands, a lift
@@ -260,21 +442,28 @@ fn arm_transports(
     templates: Res<GameObjectTemplates>,
     // A re-created lift is already armed but carries a fresh seed, so it re-enters to consume it.
     pending: Query<
-        (Entity, &Guid, Option<&ElevatorSeed>, Option<&ObjectStore>),
         (
-            With<TransportAnchor>,
-            Or<(Without<Transport>, With<ElevatorSeed>)>,
+            Entity,
+            &Guid,
+            &TransportAnchor,
+            Option<&ElevatorSeed>,
+            Option<&ObjectStore>,
         ),
+        Or<(Without<Transport>, With<ElevatorSeed>)>,
     >,
 ) {
     if pending.is_empty() {
         return;
     }
-    for (entity, guid, seed, store) in &pending {
+    for (entity, guid, anchor, seed, store) in &pending {
         // The lift arm.
         if let Some(seed) = seed {
             let Timetables {
-                elevators, lifts, ..
+                elevators,
+                lifts,
+                rotations,
+                turns,
+                ..
             } = &mut *timetables;
             let Some(paths) = elevators.as_ref() else {
                 continue; // no client data: stays frozen
@@ -300,23 +489,44 @@ fn arm_transports(
                 .or_insert_with(|| Arc::new(frames.to_vec()))
                 .clone();
             let period_ms = elevator_period_ms(&frames);
-            // No rotation on the wire: the pure-yaw quat, the encoding 1.12 spawn rows use.
-            let quat = seed.quat.unwrap_or_else(|| {
-                let (s, c) = (seed.yaw * 0.5).sin_cos();
-                [0.0, 0.0, s, c]
+            let keys = turns
+                .entry(seed.entry)
+                .or_insert_with(|| {
+                    Arc::new(
+                        rotations
+                            .as_ref()
+                            .and_then(|r| r.entry(seed.entry))
+                            .map_or_else(Vec::new, <[RotationKey]>::to_vec),
+                    )
+                })
+                .clone();
+            // A non-zero `GAMEOBJECT_LEVEL` is a stop: the car starts on its state's leg, as far
+            // through it as `GAMEOBJECT_DYNAMIC`'s high half says, at the create's clock
+            // (`0x711f20`). Absent is state 0 and no stop.
+            let fields = store.map(|s| &s.0);
+            let state = fields.and_then(|f| f.gameobject_state()).unwrap_or(0);
+            let stop_ms = fields.map_or(0, |f| f.gameobject_level());
+            let stops = (stop_ms != 0).then(|| {
+                let progress = fields.map_or(0, |f| f.gameobject_path_progress());
+                LiftStops::new(stop_ms, period_ms, state, progress, anchor.progress_ms)
             });
             debug!(
-                "transport: lift entry {} armed — period {period_ms} ms (guid {:#x})",
+                "transport: lift entry {} armed — period {period_ms} ms, stop {stop_ms} ms, state \
+                 {state} (guid {:#x})",
                 seed.entry, guid.0
             );
             commands.entity(entity).remove::<ElevatorSeed>().insert((
                 Transport {
                     drive: Drive::Lift(Lift {
                         frames,
+                        rotations: keys,
                         period_ms,
                         base_pos: seed.base_pos,
-                        quat,
+                        parent: parent_or_identity(seed.parent),
+                        own: seed.quat.filter(|q| is_rotation(*q)),
                         yaw: seed.yaw,
+                        stops,
+                        state,
                     }),
                     was_moving: false,
                 },
@@ -330,7 +540,14 @@ fn arm_transports(
         let Some(mo) = templates.get(guid.0).and_then(|t| t.mo_transport) else {
             continue; // template answer not in yet: next frame
         };
-        let Timetables { nodes, built, .. } = &mut *timetables;
+        let Timetables {
+            nodes,
+            built,
+            physics,
+            ..
+        } = &mut *timetables;
+        // Property 99 names the rocking row (`0x711b50`); none sails level.
+        let physics = physics.as_ref().and_then(|p| p.get(mo.physics_id)).copied();
         let Some(nodes) = nodes.as_ref() else {
             continue; // no client data: stays frozen
         };
@@ -363,11 +580,48 @@ fn arm_transports(
             // tree is tuned for immobile geometry.
             commands.entity(entity).insert((
                 Transport {
-                    drive: Drive::Taxi(timetable),
+                    drive: Drive::Taxi(timetable, physics),
                     was_moving: false,
                 },
                 RigidBody::Kinematic,
             ));
+        }
+    }
+}
+
+/// Whether `q` can orient a model: an absent field folds to zero, which would normalize to `NaN`.
+fn is_rotation(q: [f32; 4]) -> bool {
+    q.iter().map(|c| c * c).sum::<f32>() > 0.5
+}
+
+/// The parent rotation as sent, or the identity for an absent (all-zero) one, the basis the
+/// reference's 3×3 builds from a zero quaternion (`0x4c5100`).
+fn parent_or_identity(q: [f32; 4]) -> [f32; 4] {
+    if q == [0.0; 4] {
+        [0.0, 0.0, 0.0, 1.0]
+    } else {
+        q
+    }
+}
+
+/// Hand each lift its GO state edges, in wire order, before the tick samples it: the state is
+/// `GAMEOBJECT_BYTES_1` byte 0, and the type, art kit and progress share the word.
+fn follow_lift_states(
+    mut edges: MessageReader<crate::net::FieldChanged>,
+    mut lifts: Query<(&mut Transport, &TransportAnchor)>,
+) {
+    for e in edges.read() {
+        if e.kind != benilla_protocol::messages::ObjectType::GameObject
+            || e.index != benilla_protocol::field::FIELD_GAMEOBJECT_BYTES_1
+        {
+            continue;
+        }
+        let new = benilla_protocol::field::gameobject_state_of(e.new);
+        if new == benilla_protocol::field::gameobject_state_of(e.old) {
+            continue;
+        }
+        if let Ok((mut transport, anchor)) = lifts.get_mut(e.entity) {
+            transport.follow_state(new, anchor);
         }
     }
 }
@@ -394,7 +648,7 @@ fn tick_transports(
     for (guid, mut transport, anchor, mut transform, mut visibility, position, rotation) in
         &mut transports
     {
-        let cycle = transport.cycle_ms(anchor);
+        let cycle = transport.step_cycle_ms(anchor);
         let sample = transport.sample(cycle, current_map.0);
         if sample.moving != transport.was_moving {
             transport.was_moving = sample.moving;
@@ -419,6 +673,123 @@ fn tick_transports(
     }
 }
 
+/// Move each transport's WMO def to where the tick put it, as the transport's movement update
+/// does before the mover runs (`0x7134a0` -> `0x77fdd0` -> `0x7b67b0`), so a body on its deck
+/// meets the faces where they are drawn this frame, and hide or show it with the ship
+/// (`0x783a60`), so none links to one that is gone.
+#[allow(clippy::type_complexity)] // one moved-transport filter
+fn move_world_object_defs(
+    map: Option<ResMut<benilla_world::terrain_stream::FacetMap>>,
+    transports: Query<
+        (&Guid, &Transform, &Visibility),
+        (
+            With<Transport>,
+            Or<(Changed<Transform>, Changed<Visibility>)>,
+        ),
+    >,
+) {
+    let Some(mut map) = map else { return };
+    for (guid, transform, shown) in &transports {
+        if map.holds_wmo_object(guid.0) {
+            let m = crate::facet_objects::world_object_matrix(transform);
+            map.move_wmo_object(guid.0, m, guid.0, *shown == Visibility::Hidden);
+        }
+    }
+}
+
+/// The anim roots of a WMO transport's set-0 props that author a ship sequence, recorded as the
+/// props spawn ([`crate::entities`]'s WMO prop lane).
+#[derive(Component, Default)]
+#[component(storage = "SparseSet")]
+pub(crate) struct ShipProps(pub(crate) Vec<Entity>);
+
+/// Hand each boat's ship state to its props: the reference sets it on every set-0 doodad of the
+/// world object when the state changes (`0x7134a0` -> `0x7b45f0`), each prop resolving the id
+/// through its `AnimationData.dbc` fallback (`0x832ab0` -> `0x826350`), so a prop that lacks the
+/// ship sequences plays Stand.
+#[allow(clippy::type_complexity)] // one Bevy system's full input set
+fn drive_ship_props(
+    current_map: Option<Res<CurrentMap>>,
+    anim_data: Option<Res<crate::creature_anim::AnimData>>,
+    transports: Query<(Entity, &Transport, &TransportAnchor, &ShipProps, &Transform)>,
+    mut hosts: Query<(
+        &benilla_assets::ModelAnimations,
+        Option<&mut benilla_world::doodad_anim::HostSequence>,
+        Option<&AnimationPlayer>,
+        Option<&benilla_world::doodad_anim::DoodadAnimHost>,
+    )>,
+    time: Res<Time>,
+    mut next_sample: Local<f32>,
+    mut commands: Commands,
+) {
+    let Some(current_map) = current_map else {
+        return;
+    };
+    let tracing = benilla_assets::trace::enabled_for("ship");
+    // Once a second, each prop's playing clips, for the instrument.
+    let sampling = tracing && time.elapsed_secs() >= *next_sample;
+    if sampling {
+        *next_sample = time.elapsed_secs() + 1.0;
+    }
+    for (boat, transport, anchor, props, boat_tf) in &transports {
+        let Some(sequence) = transport.ship_sequence(anchor, current_map.0) else {
+            continue;
+        };
+        for &root in &props.0 {
+            // Absent until the prop's spawn commands apply: next frame.
+            let Ok((anims, current, player, host)) = hosts.get_mut(root) else {
+                continue;
+            };
+            let id = match anim_data.as_deref() {
+                Some(data) => anims.resolve(sequence, &data.0).id,
+                None if anims.find(sequence).is_some() => sequence,
+                None => benilla_formats::SHIP_STAND,
+            };
+            let want = benilla_world::doodad_anim::HostSequence(id);
+            let changed = match current {
+                Some(mut c) => c.set_if_neq(want),
+                None => {
+                    commands.entity(root).insert(want);
+                    true
+                }
+            };
+            if tracing && changed {
+                benilla_assets::trace::line(
+                    "ship",
+                    &format!(
+                        "boat {boat} cycle={} state={sequence} prop {root} plays {id}",
+                        transport.cycle_ms(anchor)
+                    ),
+                );
+            }
+            if sampling {
+                let at = benilla_assets::coords::bevy_to_wow(boat_tf.translation);
+                let clips: Vec<String> = player
+                    .map(|p| {
+                        p.playing_animations()
+                            .map(|(n, a)| {
+                                format!("{}:w{:.2}:t{:.2}", n.index(), a.weight(), a.seek_time())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                benilla_assets::trace::line(
+                    "ship",
+                    &format!(
+                        "sample boat {boat} at=[{:.0},{:.0},{:.0}] state={sequence} prop {root} \
+                         plays {id} drawn={} clips=[{}]",
+                        at[0],
+                        at[1],
+                        at[2],
+                        host.is_some_and(|h| h.drawn),
+                        clips.join(" ")
+                    ),
+                );
+            }
+        }
+    }
+}
+
 /// Write a sampled pose into the transform and avian's `Position`/`Rotation`: avian syncs
 /// `Transform` before `Update`, so without the mirror this frame's casts see last frame's deck.
 /// Takes `&mut Mut<Transform>` so the change flag is set only on a real change; a plain
@@ -430,7 +801,10 @@ fn write_deck_pose(
     rotation: Option<Mut<Rotation>>,
 ) {
     let translation = benilla_assets::coords::wow_to_bevy(sample.pos);
-    let heading = Quat::from_rotation_y(sample.heading);
+    let heading = sample.rotation.map_or_else(
+        || Quat::from_rotation_y(sample.heading),
+        benilla_assets::coords::wow_rotation_to_bevy,
+    );
     // Read through `Deref` (no flag), write through `DerefMut` (flag), only on a change.
     if transform.translation != translation || transform.rotation != heading {
         transform.translation = translation;
@@ -726,8 +1100,7 @@ fn place_deck_passengers(
 /// re-derives Z from a world trace at the composed position, whose class mask has the `0x100000`
 /// bit that admits GameObject meshes, the deck among them.
 ///
-/// It runs here, not in [`crate::net::ground_clamp_creatures`] (in `WorldStage::Net`), because
-/// only after [`compose_riders`] and the deck's own collider refit are the rider's position and
+/// It runs after the riders compose, because only after [`compose_riders`] and the deck's own collider refit are the rider's position and
 /// the deck's box this frame's. The height goes to the `Transform`, not `local_pos`, which
 /// [`compose_riders`] recomposes from every frame.
 ///
@@ -746,13 +1119,12 @@ pub(crate) fn ground_deck_riders(
         (With<TransportRider>, Without<Transport>),
     >,
 ) {
-    /// The probe's reach above and below the seat, the creature clamp's
-    /// (`GROUND_CLAMP_UP`/`_DOWN`): short of a deck one storey up.
+    /// The probe's reach above and below the seat: short of a deck one storey up.
     const UP: f32 = 2.5;
     const DOWN: f32 = 4.0;
     for (mut transform, motion, spline) in &mut riders {
         // Only a grounded deck path: a flying one (the `0x200` bit) owns its altitude, and a
-        // world-frame spline is `ground_clamp_creatures`'.
+        // world-frame path is the movement body's.
         if spline.deck.is_none() || !spline.grounded {
             continue;
         }
@@ -1032,9 +1404,200 @@ mod tests {
         let nodes = cat.path(241).expect("taxi path 241 (Ratchet–Booty Bay)");
         let tt = TransportTimetable::build(nodes, 30.0, 1.0).expect("path 241 builds");
         Transport {
-            drive: Drive::Taxi(Arc::new(tt)),
+            drive: Drive::Taxi(Arc::new(tt), None),
             was_moving: false,
         }
+    }
+
+    /// A ship under a unit that stands still: the floor it gives the unit leaves in the frame the
+    /// ship hides or sails (`0x783a60`, `0x7134a0` -> `0x7b67b0`), ahead of our mover, comes back in
+    /// the frame it shows, and a ship at its dock publishes nothing.
+    ///
+    /// The frame is the client's own as far as the ship goes: the loop with its idle walk
+    /// ([`crate::game_loop::GameLoopPlugin`]), all of [`TransportPlugin`] in the movement idle, and
+    /// [`publish_facet_objects`](crate::facet_objects) ahead of the stream stage. Two systems stand
+    /// in where the client's need a GPU or streamed files, each in the sets of the one it stands for:
+    /// a feed that hands a changed list to `FacetMap::set_wmo_objects` as the map's own does, with
+    /// a level deck for the ship's model, and `mover`, which asks for the floor, for our control.
+    #[test]
+    fn a_ship_gives_a_standing_unit_its_floor_in_the_frame_it_shows_hides_or_moves() {
+        use crate::char_select::{ClientState, InWorldGated};
+        use crate::game_loop::{IdleHandler, IdleWork};
+        use crate::sound::footsteps::{tests::hull, Footsteps};
+        use benilla_world::schedule::WorldStage;
+        use benilla_world::terrain_stream::{FacetMap, FacetWmoObjects};
+        use benilla_world::world_point::{Subject, WorldPoint};
+        const SHIP: u64 = 0x1fc0_0000_0000_0014;
+        // Transport_Pirate_ship.wmo.
+        const DISPLAY: u32 = 7570;
+        const WOOD: u32 = 4;
+        /// Where the unit stands, and the floor's type there: as our mover finds it, and once the
+        /// frame is over.
+        #[derive(Resource, Default)]
+        struct Stand {
+            at: Vec3,
+            mover: Option<u32>,
+            after: Option<u32>,
+        }
+        #[derive(Resource, Default)]
+        struct Published(u32);
+        #[derive(Component)]
+        struct Standing;
+        fn floor(world: &WorldPoint, steps: &Footsteps, unit: Entity, at: Vec3) -> Option<u32> {
+            let at = GlobalTransform::from_translation(at);
+            world.terrain_type(&steps.0, Subject::Unit(unit), &at)
+        }
+        fn mover(
+            world: WorldPoint,
+            steps: Res<Footsteps>,
+            unit: Single<Entity, With<Standing>>,
+            mut stand: ResMut<Stand>,
+        ) {
+            stand.mover = floor(&world, &steps, *unit, stand.at);
+        }
+        fn end(
+            world: WorldPoint,
+            steps: Res<Footsteps>,
+            unit: Single<Entity, With<Standing>>,
+            list: Res<FacetWmoObjects>,
+            mut stand: ResMut<Stand>,
+            mut published: ResMut<Published>,
+        ) {
+            stand.after = floor(&world, &steps, *unit, stand.at);
+            published.0 += u32::from(list.is_changed());
+        }
+        let data = benilla_formats::wow_data_or_skip!();
+        let mut chain = benilla_formats::open_chain(&data).expect("open chain");
+        let ferry = ferry_241(&mut chain);
+        // Moments of its cycle: at the dock, a while on its way from it, and on the other continent.
+        let period = ferry.period_ms();
+        let find = |want: &dyn Fn(&TransportSample) -> bool| {
+            (0..period)
+                .step_by(500)
+                .find(|&ms| want(&ferry.sample(ms, 0)))
+                .expect("the ferry has the moment")
+        };
+        let docked = find(&|s| s.map == 0 && !s.moving) + 1000;
+        let dock = Vec3::from(ferry.sample(docked, 0).pos);
+        let away = find(&|s| s.map == 0 && Vec3::from(s.pos).distance(dock) > 300.0);
+        let elsewhere = find(&|s| s.map == 1);
+
+        let displays = benilla_formats::load_gameobject_catalog(&mut chain).expect("displays");
+        let steps = benilla_formats::load_footstep_catalog(&mut chain).expect("footsteps");
+        let hull = hull(WOOD);
+        let mut app = App::new();
+        app.add_plugins((
+            bevy::state::app::StatesPlugin,
+            crate::game_loop::GameLoopPlugin,
+            TransportPlugin,
+            crate::facet_objects::FacetObjectsPlugin,
+        ))
+        .insert_state(ClientState::InWorld)
+        .insert_resource(CurrentMap(0))
+        .insert_resource(crate::entities::GameObjects::of(displays))
+        .insert_resource(Footsteps(steps))
+        .init_resource::<Time>()
+        .init_resource::<GameObjectTemplates>()
+        .init_resource::<crate::player::Player>()
+        .init_resource::<crate::net::GuidIndex>()
+        // What the colliders' refit and the riders' ground cast read, with no collider in the world.
+        .init_resource::<avian3d::prelude::NarrowPhaseConfig>()
+        .init_resource::<avian3d::prelude::PhysicsLengthUnit>()
+        .init_resource::<avian3d::collider_tree::ColliderTrees>()
+        .init_resource::<avian3d::collider_tree::MovedProxies>()
+        .init_resource::<benilla_world::collision::MoverTraceExclusions>()
+        .init_resource::<Stand>()
+        .init_resource::<Published>()
+        .add_message::<crate::net::FieldChanged>()
+        .add_message::<crate::net::WorldportMessage>()
+        .add_systems(
+            Update,
+            (move |mut map: ResMut<FacetMap>, list: Res<FacetWmoObjects>| {
+                if list.is_changed() {
+                    map.set_wmo_objects(&list.0, &hull);
+                }
+            })
+            .in_set(WorldStage::Stream),
+        )
+        .add_systems(
+            IdleWork(IdleHandler::Movement),
+            mover
+                .in_set(crate::player::PlayerControlSet)
+                .in_set(WorldStage::Input)
+                .in_set(InWorldGated),
+        )
+        .add_systems(Last, end);
+        benilla_world::world_point::init_world_point_resources(app.world_mut());
+        crate::game_loop::register_idle(app.world_mut(), IdleHandler::Movement);
+        let anchor = |progress_ms| TransportAnchor {
+            progress_ms,
+            at: Instant::now(),
+        };
+        let bytes = [(
+            benilla_protocol::field::FIELD_GAMEOBJECT_BYTES_1,
+            15 << 8, // MO_TRANSPORT
+        )];
+        let ship = app
+            .world_mut()
+            .spawn((
+                Guid(SHIP),
+                crate::net::NetEntity {
+                    kind: benilla_protocol::EntityKind::GameObject,
+                    display_id: Some(DISPLAY),
+                    scale: 1.0,
+                },
+                ObjectStore(benilla_protocol::ObjectFields::from_pairs(&bytes)),
+                Transform::default(),
+                Visibility::Hidden,
+                crate::facet_objects::WirePosition::next([0.0; 3], 0.0),
+                ferry,
+                anchor(docked),
+            ))
+            .id();
+        app.world_mut()
+            .spawn((Standing, GlobalTransform::default()));
+
+        // One frame with the ship at `ms` of its cycle: the floor the mover found and the one the
+        // frame left, and how often the list was published.
+        let frame = |app: &mut App, ms: u32| {
+            app.world_mut().entity_mut(ship).insert(anchor(ms));
+            app.world_mut().resource_mut::<Published>().0 = 0;
+            app.update();
+            let world = app.world();
+            let stand = world.resource::<Stand>();
+            ([stand.mover, stand.after], world.resource::<Published>().0)
+        };
+        let pose = |app: &App| *app.world().get::<Transform>(ship).unwrap();
+        frame(&mut app, docked);
+        // On its deck, a hand over the floor.
+        let deck = Vec3::Y * 0.05;
+        let stands = pose(&app) * deck;
+        app.world_mut().resource_mut::<Stand>().at = stands;
+        let (wood, none) = ([Some(WOOD); 2], [None; 2]);
+        assert_eq!(frame(&mut app, docked).0, wood, "at its dock");
+        assert_eq!(frame(&mut app, docked), (wood, 0), "published once");
+
+        assert_eq!(frame(&mut app, elsewhere), (none, 1), "hidden");
+        let hidden = app.world().get::<Visibility>(ship);
+        assert_eq!(hidden, Some(&Visibility::Hidden));
+        assert_eq!(frame(&mut app, docked), (wood, 1), "shown again");
+
+        // Hidden and shown with no move at all.
+        for (shown, floor) in [(Visibility::Hidden, none), (Visibility::Inherited, wood)] {
+            // The step writes what the ship's cycle says, so the ship is off its cycle here.
+            let taken = app.world_mut().entity_mut(ship).take::<TransportAnchor>();
+            let at = pose(&app);
+            *app.world_mut().get_mut::<Visibility>(ship).unwrap() = shown;
+            app.update();
+            assert_eq!(pose(&app), at);
+            let stand = app.world().resource::<Stand>();
+            assert_eq!([stand.mover, stand.after], floor, "{shown:?}, no move");
+            app.world_mut().entity_mut(ship).insert(taken.unwrap());
+        }
+
+        assert_eq!(frame(&mut app, away), (none, 1), "sailed from under it");
+        app.world_mut().resource_mut::<Stand>().at = pose(&app) * deck;
+        assert_eq!(frame(&mut app, away).0, wood, "and its deck with it");
     }
 
     /// Path 241's Kalimdor legs are the first frames of the cycle, so crossing to Kalimdor is the
@@ -1117,6 +1680,66 @@ mod tests {
         assert!(lift.reseek_to_map(&mut anchor, 1).is_none());
     }
 
+    /// A car's path offset turns by its parent rotation, not its own: the Deeprun Tram's cars
+    /// face 90° but their path runs along the parent's 180° (`0x70daa0`). Its own rotation orients
+    /// it while it has no rotation keys; with keys, the slerped key times the parent does.
+    #[test]
+    fn a_lift_moves_by_its_parent_rotation_and_turns_by_its_keys() {
+        let quarter = std::f32::consts::FRAC_PI_4.sin_cos();
+        let own = [0.0, 0.0, quarter.0, quarter.1];
+        let half_turn = [0.0, 0.0, 1.0, 0.0];
+        let mut lift = parked_lift();
+        lift.frames = Arc::new(vec![
+            ElevatorKeyframe {
+                time_ms: 0,
+                pos: [0.0; 3],
+                sequence: 0,
+            },
+            ElevatorKeyframe {
+                time_ms: 1000,
+                pos: [0.0, -100.0, 0.0],
+                sequence: 0,
+            },
+        ]);
+        lift.parent = half_turn;
+        lift.own = Some(own);
+        let transport = Transport {
+            drive: Drive::Lift(lift),
+            was_moving: false,
+        };
+        let s = transport.sample(500, 0);
+        let want = [10.0, 70.0, 30.0];
+        assert!(
+            s.pos.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3),
+            "along the parent's +y: {:?}",
+            s.pos
+        );
+        assert_eq!(s.rotation, Some(own), "no keys: its own rotation");
+
+        let Drive::Lift(mut lift) = transport.drive else {
+            unreachable!()
+        };
+        lift.rotations = Arc::new(vec![
+            RotationKey {
+                time_ms: 0,
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            RotationKey {
+                time_ms: 1000,
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+        ]);
+        let transport = Transport {
+            drive: Drive::Lift(lift),
+            was_moving: false,
+        };
+        let r = transport.sample(500, 0).rotation.expect("keyed");
+        assert!(
+            r.iter().zip(half_turn).all(|(a, b)| (a - b).abs() < 1e-5),
+            "the key times the parent: {r:?}"
+        );
+    }
+
     /// A two-frame pause path at `base_pos`.
     pub(super) fn parked_lift() -> Lift {
         Lift {
@@ -1124,17 +1747,154 @@ mod tests {
                 ElevatorKeyframe {
                     time_ms: 0,
                     pos: [0.0; 3],
+                    sequence: 0,
                 },
                 ElevatorKeyframe {
                     time_ms: 1000,
                     pos: [0.0; 3],
+                    sequence: 0,
                 },
             ]),
+            rotations: Arc::new(Vec::new()),
             period_ms: 1000,
             base_pos: [10.0, 20.0, 30.0],
-            quat: [0.0, 0.0, 0.0, 1.0],
+            parent: [0.0, 0.0, 0.0, 1.0],
+            own: None,
             yaw: 0.5,
+            stops: None,
+            state: 0,
         }
+    }
+
+    /// The Ring of Valor's shape at `base_pos`: 20 yd up by the stop at 20 s, down again by 40 s,
+    /// streamed in at rest in `state`.
+    fn stopping_lift(state: u32) -> Lift {
+        let frame = |time_ms, z| ElevatorKeyframe {
+            time_ms,
+            pos: [0.0, 0.0, z],
+            sequence: 0,
+        };
+        Lift {
+            frames: Arc::new(vec![frame(0, 0.0), frame(20_000, 20.0), frame(40_000, 0.0)]),
+            period_ms: 40_000,
+            stops: Some(LiftStops::new(20_000, 40_000, state, 0xffff, 0)),
+            state,
+            ..parked_lift()
+        }
+    }
+
+    /// A lift whose `GAMEOBJECT_LEVEL` names a stop waits at the foot of its path while ready,
+    /// however long, climbs to the stop when its state goes active and holds there (`0x710640`);
+    /// a looping car would be 15 yd up 15 s in and back down at 40 s.
+    #[test]
+    fn a_stoppable_lift_waits_for_its_state_then_runs_to_the_stop() {
+        use benilla_protocol::field::FIELD_GAMEOBJECT_BYTES_1;
+        use benilla_protocol::messages::ObjectType;
+        const CAR: u64 = 0xF110_0000_0000_0003;
+        let mut app = App::new();
+        app.insert_resource(CurrentMap(618))
+            .add_message::<crate::net::FieldChanged>()
+            .add_systems(Update, (follow_lift_states, tick_transports).chain());
+        let lift = app
+            .world_mut()
+            .spawn((
+                Guid(CAR),
+                Transport {
+                    drive: Drive::Lift(stopping_lift(1)),
+                    was_moving: false,
+                },
+                TransportAnchor {
+                    progress_ms: 0,
+                    at: Instant::now(),
+                },
+                Transform::default(),
+                Visibility::Hidden,
+            ))
+            .id();
+        // Age the clock: the anchor landed that much longer ago.
+        let pass = |app: &mut App, ms: u64| {
+            let mut anchor = app.world_mut().get_mut::<TransportAnchor>(lift).unwrap();
+            anchor.at = anchor
+                .at
+                .checked_sub(std::time::Duration::from_millis(ms))
+                .expect("a clock old enough to rewind");
+            app.update();
+        };
+        let height = |app: &App| {
+            let at = app.world().get::<Transform>(lift).unwrap().translation;
+            benilla_assets::coords::bevy_to_wow(at)[2] - 30.0
+        };
+        // The state byte under the type byte (11).
+        let word = |state: u32| 11 << 8 | state;
+        let edge = |app: &mut App, old: u32, new: u32| {
+            app.world_mut().write_message(crate::net::FieldChanged {
+                entity: lift,
+                guid: CAR,
+                kind: ObjectType::GameObject,
+                index: FIELD_GAMEOBJECT_BYTES_1,
+                old: word(old),
+                new: word(new),
+            });
+        };
+
+        for ms in [0, 15_000, 40_000, 100_000] {
+            pass(&mut app, ms);
+            assert_eq!(height(&app), 0.0, "ready, {ms} ms on");
+        }
+        assert_eq!(
+            app.world().get::<Visibility>(lift),
+            Some(&Visibility::Inherited)
+        );
+
+        // The gates open: active.
+        edge(&mut app, 1, 0);
+        pass(&mut app, 0);
+        assert!(height(&app) < 0.5, "just leaving: {}", height(&app));
+        pass(&mut app, 10_000);
+        assert!((height(&app) - 10.0).abs() < 0.5, "{}", height(&app));
+        pass(&mut app, 10_000);
+        assert!((height(&app) - 20.0).abs() < 1e-3, "{}", height(&app));
+        pass(&mut app, 60_000);
+        assert!((height(&app) - 20.0).abs() < 1e-3, "held at the stop");
+
+        // An edge of another byte of the word is no state change.
+        app.world_mut().write_message(crate::net::FieldChanged {
+            entity: lift,
+            guid: CAR,
+            kind: ObjectType::GameObject,
+            index: FIELD_GAMEOBJECT_BYTES_1,
+            old: word(0),
+            new: word(0) | 0xff00_0000,
+        });
+        pass(&mut app, 5_000);
+        assert!((height(&app) - 20.0).abs() < 1e-3, "{}", height(&app));
+
+        // Ready again: down the far leg, then at rest at the foot.
+        edge(&mut app, 0, 1);
+        pass(&mut app, 0);
+        pass(&mut app, 10_000);
+        assert!((height(&app) - 10.0).abs() < 0.5, "{}", height(&app));
+        pass(&mut app, 30_000);
+        assert_eq!(height(&app), 0.0);
+    }
+
+    /// A lift with no stop loops its path whatever its state: the edge is not its clock's.
+    #[test]
+    fn a_looping_lift_ignores_its_state() {
+        let mut transport = Transport {
+            drive: Drive::Lift(Lift {
+                stops: None,
+                ..stopping_lift(1)
+            }),
+            was_moving: false,
+        };
+        let anchor = TransportAnchor {
+            progress_ms: 55_000,
+            at: Instant::now(),
+        };
+        transport.follow_state(0, &anchor);
+        let cycle = transport.step_cycle_ms(&anchor);
+        assert!((15_000..15_500).contains(&cycle), "{cycle}");
     }
 
     /// A pause path samples the same pose forever, so after the arming write nothing changes.

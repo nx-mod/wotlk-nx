@@ -19,6 +19,9 @@ use bevy::render::{Render, RenderApp, RenderSystems};
 use crate::mesh_tag::MAX_RIG_SLOTS;
 use crate::vis_chain::VisChainOnly;
 
+#[cfg(feature = "dev")]
+pub(crate) mod census;
+
 /// Bone capacity across every live rig, about twice a Lower Blackrock Spire census (~61 k).
 /// Mirrored by `wow_model.wgsl`'s region declaration: keep in sync.
 pub(crate) const MAX_PALETTE_BONES: usize = 131_072;
@@ -39,7 +42,8 @@ pub const BODY_RESERVE: usize = 128;
 
 /// Byte offset of the rig slot table (a base bone index a slot), after the prop-probe region.
 pub(crate) fn rig_table_region_offset() -> u64 {
-    crate::lighting::prop_probe_region_offset() + (7 * crate::lighting::MAX_PROP_PROBES * 16) as u64
+    crate::lighting::prop_probe_region_offset()
+        + (crate::lighting::PROBE_ROWS * crate::lighting::MAX_PROP_PROBES * 16) as u64
 }
 
 /// Byte offset of the rig origin table (a `vec4` a slot), after the tint table, as in the shader.
@@ -98,11 +102,14 @@ pub struct RigPalettes {
     mirrored: Vec<bool>,
     /// Bone ranges rewritten since the last publish; `.2` = the owning slot was mirrored.
     dirty: Vec<(u32, u32, bool)>,
+    /// The main-world frame counter the publish compares against: publishes inside one frame
+    /// append to one list, and the next frame's extraction is a new list.
+    frame: u64,
     table_generation: u64,
     peak_slots: usize,
     peak_bones: u32,
     live_bones: u32,
-    /// Allocations refused since the last `WOW_RIG_CENSUS` line; reset by [`census_rig_palettes`].
+    /// Allocations refused since the last `WOW_RIG_CENSUS` line; reset by the census.
     denied: u32,
     /// The exhaustion warning's once-a-session latch, never reset: [`Self::denied`] resets with
     /// each census, so gating on it would warn once a census window.
@@ -130,6 +137,7 @@ impl Default for RigPalettes {
             slot_high: 1, // slot 0 = the "no rig" tag sentinel
             free_ranges: vec![(0, MAX_PALETTE_BONES as u32)],
             dirty: Vec::new(),
+            frame: 0,
             table_generation: 0,
             peak_slots: 0,
             peak_bones: 0,
@@ -463,6 +471,41 @@ impl RigPalettes {
             let mirrored = self.mirrored.get(slot as usize).copied().unwrap_or(false);
             self.dirty.push((base, n, mirrored));
         }
+    }
+
+    /// Copy raw rig-relative bone rows into `(slot, base)` without a [`RigSkin`] component (e.g.
+    /// a skybox evaluated on its own clock). Skips the copy-on-write and dirty push when every row
+    /// is unchanged.
+    pub(crate) fn write_raw_rows(&mut self, slot: u16, base: u32, bones: &[[[f32; 4]; 3]]) {
+        let n = bones.len() as u32;
+        if n == 0 {
+            return;
+        }
+        let r = 3 * base as usize;
+        let end = r + 3 * bones.len();
+        let flat = bones.as_flattened();
+        if self.rows.get(r..end) == Some(flat) {
+            return;
+        }
+        self.cost_rows += n;
+        let wm = self.bone_watermark();
+        let rows = rows_make_mut(
+            &mut self.rows,
+            &mut self.spare,
+            &mut self.since_swap,
+            wm,
+            (r, end),
+            &mut self.cost_copies,
+            &mut self.cost_copy_us,
+        );
+        rows[r..end].copy_from_slice(flat);
+        let mirrored = self.mirrored.get(slot as usize).copied().unwrap_or(false);
+        self.dirty.push((base, n, mirrored));
+    }
+
+    /// Publish a slot's world origin without rewriting its bone rows.
+    pub(crate) fn set_slot_origin(&mut self, slot: u16, origin: Vec3) {
+        self.set_origin(slot, origin);
     }
 
     /// The rider write: every row of `slot` gets one rigid frame in the host rig's space (a model
@@ -820,28 +863,28 @@ pub struct RigPart(pub Entity);
 /// every rig with a joint whose `GlobalTransform` changed.
 fn compute_rig_palettes(
     changed: Query<&RigJoint, Changed<GlobalTransform>>,
-    rigs: Query<(&RigSkin, Option<&InheritedVisibility>)>,
-    revealed: Query<Entity, (With<RigSkin>, Changed<InheritedVisibility>)>,
+    rigs: Query<&RigSkin>,
+    scene: crate::scene_draw::SceneShown,
     mut gone: RemovedComponents<RigSkin>,
     worlds: Query<Ref<GlobalTransform>>,
     ibps: Res<Assets<SkinnedMeshInverseBindposes>>,
     mut palettes: ResMut<RigPalettes>,
-    // Rigs that moved while hidden: written on the frame they show, from that frame's joints.
+    // Rigs that moved undrawn: written on the frame they draw, from that frame's joints.
     mut stale: Local<bevy::ecs::entity::EntityHashSet>,
 ) {
     for root in gone.read() {
         stale.remove(&root);
     }
     let mut dirty_rigs: HashSet<Entity> = changed.iter().map(|j| j.0).collect();
-    dirty_rigs.extend(revealed.iter().filter(|e| stale.contains(e)));
+    dirty_rigs.extend(stale.iter().filter(|&&e| scene.posed(e)));
     for root in dirty_rigs {
-        let Ok((rig, shown)) = rigs.get(root) else {
+        let Ok(rig) = rigs.get(root) else {
             continue; // allocation failed at spawn (bind-pose fallback) or already torn down
         };
-        // A hidden rig's palette feeds no draw: a crowd's walking bodies out of view would
-        // rewrite and upload every attachment each frame. A holder outside the visibility tree
-        // (a booth's) counts as shown.
-        if shown.is_some_and(|v| !v.get()) {
+        // The palette of a rig hidden, or left out by this frame's cull and out of the shadow maps'
+        // reach, feeds no draw: 12340 poses what its culls linked (`0x821a20`). A holder outside the
+        // scene (a booth's) counts as drawn.
+        if !scene.posed(root) {
             stale.insert(root);
             continue;
         }
@@ -863,11 +906,14 @@ fn compute_rig_palettes(
 
 /// The render-world mirror: `Arc` bumps and the frame's dirty ranges.
 #[derive(Resource, Clone, ExtractResource)]
-struct RigPaletteExtract {
+pub(crate) struct RigPaletteExtract {
     rows: Arc<Vec<[f32; 4]>>,
     table: Arc<Vec<u32>>,
     origins: Arc<Vec<[f32; 4]>>,
     dirty: Arc<Vec<(u32, u32, bool)>>,
+    /// The main-world frame of the last publish: a publish in the same frame appends to
+    /// `dirty`, and extraction takes the list at the frame's end.
+    published_frame: u64,
     table_generation: u64,
     origin_generation: u64,
     origin_mirror_generation: u64,
@@ -880,6 +926,7 @@ impl Default for RigPaletteExtract {
             table: Arc::new(Vec::new()),
             origins: Arc::new(Vec::new()),
             dirty: Arc::new(Vec::new()),
+            published_frame: u64::MAX,
             // != RigPalettes' initial 0, so the first publish uploads even an empty table.
             table_generation: u64::MAX,
             origin_generation: u64::MAX,
@@ -888,15 +935,39 @@ impl Default for RigPaletteExtract {
     }
 }
 
+/// Test setup: insert the palette extract resource beside `RigPalettes`.
+#[doc(hidden)]
+pub fn init_rig_palette_extract(world: &mut World) {
+    world.init_resource::<RigPaletteExtract>();
+}
+
+/// Test read: the slot table generation extraction holds.
+#[doc(hidden)]
+pub fn extract_table_generation(world: &World) -> Option<u64> {
+    world
+        .get_resource::<RigPaletteExtract>()
+        .map(|e| e.table_generation)
+}
+
+/// Advance the publish frame: publishes of one frame share it and append, the next replaces.
+fn begin_rig_palette_frame(mut palettes: ResMut<RigPalettes>) {
+    palettes.frame = palettes.frame.wrapping_add(1);
+}
+
 /// Main world, after the compute: hand the frame's dirty ranges and the shared rows to extraction.
 fn publish_rig_palettes(mut palettes: ResMut<RigPalettes>, mut out: ResMut<RigPaletteExtract>) {
+    publish_into(&mut palettes, &mut out);
+}
+
+/// Hand the dirty ranges and shared rows to extraction: the fields of a publish.
+fn publish_into(palettes: &mut RigPalettes, out: &mut RigPaletteExtract) {
     if palettes.dirty.is_empty()
         && out.table_generation == palettes.table_generation
         && out.origin_generation == palettes.origin_generation
     {
         return;
     }
-    let p = palettes.as_mut();
+    let p = palettes;
     if rig_cost_enabled() {
         eprintln!(
             "[rig-cost] ranges={} rows={} copies={} copy_ms={:.3}",
@@ -910,10 +981,37 @@ fn publish_rig_palettes(mut palettes: ResMut<RigPalettes>, mut out: ResMut<RigPa
     out.rows = Arc::clone(&p.rows);
     out.table = Arc::clone(&p.table);
     out.origins = Arc::clone(&p.origins);
-    out.dirty = Arc::new(std::mem::take(&mut p.dirty));
+    if out.published_frame == p.frame {
+        // A same-frame publish appends to the list extraction has not taken yet; a fresh `Arc`
+        // keeps the upload's pointer check firing for the new ranges.
+        if !p.dirty.is_empty() {
+            let mut ranges = out.dirty.as_ref().clone();
+            ranges.append(&mut p.dirty);
+            out.dirty = Arc::new(ranges);
+        }
+    } else {
+        out.dirty = Arc::new(std::mem::take(&mut p.dirty));
+    }
+    out.published_frame = p.frame;
     out.table_generation = p.table_generation;
     out.origin_generation = p.origin_generation;
     out.origin_mirror_generation = p.origin_mirror_generation;
+}
+
+/// Publish the palette rows a render writer posed after [`publish_rig_palettes`] ran, so this
+/// frame's extraction and upload draw the pose it wrote: 12340 animates and draws a model frame's
+/// scene in one call (`0x95fc30`: `0x821a20` at `0x95ff39`, `0x823cb0` at `0x95ff49`).
+pub fn publish_now(world: &mut World) {
+    if !world.contains_resource::<RigPalettes>() || !world.contains_resource::<RigPaletteExtract>()
+    {
+        return;
+    }
+    world.resource_scope(|world, mut out: Mut<RigPaletteExtract>| {
+        let Some(mut palettes) = world.get_resource_mut::<RigPalettes>() else {
+            return;
+        };
+        publish_into(&mut palettes, &mut out);
+    });
 }
 
 /// The glue and portrait booths' studio light buffers, which mirror the palette regions.
@@ -1043,109 +1141,13 @@ fn coalesce_ranges_with_gap(mut ranges: Vec<(u32, u32)>, gap: u32) -> Vec<(u32, 
     out
 }
 
-/// `WOW_RIG_CENSUS=<secs>` (unparseable: 5): a periodic line of who holds the palette's slots, by
-/// lane, with a bones-per-slot histogram, denials, and the prop-probe table's occupancy: probes
-/// and rigs split the same 30 `MeshTag` payload bits, so a re-split must read both.
-fn rig_census_every() -> Option<f32> {
-    static EVERY: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
-    *EVERY.get_or_init(|| {
-        std::env::var("WOW_RIG_CENSUS")
-            .ok()
-            .map(|v| v.parse().unwrap_or(5.0))
-    })
-}
-
-/// The `[rig-census]` printer ([`rig_census_every`]).
-#[allow(clippy::type_complexity)] // one census's full lane classification
-fn census_rig_palettes(
-    time: Res<Time<bevy::time::Real>>,
-    rigs: Query<(
-        &RigSkin,
-        Option<&crate::doodad_anim::DoodadAnimHost>,
-        Has<crate::world_unit::WorldUnit>,
-        Has<crate::rig_rider::RigRider>,
-    )>,
-    // Rigid riders, which hold a row of their wearer's slot and no slot of their own.
-    riders: Query<&crate::rig_rider::RigRider>,
-    probes: Res<crate::lighting::PropProbes>,
-    mut palettes: ResMut<RigPalettes>,
-    mut next: Local<f32>,
-) {
-    let Some(every) = rig_census_every() else {
-        return;
-    };
-    let now = time.elapsed_secs();
-    if now < *next {
-        return;
-    }
-    *next = now + every;
-    // Lanes, `(slots, bones)` each: doodad hosts split by their draw gate, units, attached models
-    // on a slot of their own, everything else.
-    let (mut doodad, mut doodad_parked, mut unit, mut rider, mut other) = (
-        (0u32, 0u32),
-        (0u32, 0u32),
-        (0u32, 0u32),
-        (0u32, 0u32),
-        (0u32, 0u32),
-    );
-    let mut hist = [0u32; 6]; // bones/slot: ≤2, 3–4, 5–8, 9–16, 17–32, 33+
-    for (rig, host, is_unit, is_rider) in &rigs {
-        let b = rig.bones();
-        let lane = match (host, is_unit, is_rider) {
-            (Some(h), ..) if h.active => &mut doodad,
-            (Some(_), ..) => &mut doodad_parked,
-            (None, true, _) => &mut unit,
-            (None, false, true) => &mut rider,
-            (None, false, false) => &mut other,
-        };
-        lane.0 += 1;
-        lane.1 += b;
-        hist[match b {
-            0..=2 => 0,
-            3..=4 => 1,
-            5..=8 => 2,
-            9..=16 => 3,
-            17..=32 => 4,
-            _ => 5,
-        }] += 1;
-    }
-    let rigid = riders.iter().filter(|r| r.row.is_some()).count();
-    let denied = std::mem::take(&mut palettes.denied);
-    let (s, b, ps, pb) = palettes.occupancy();
-    let (p_live, p_peak) = probes.occupancy();
-    eprintln!(
-        "[rig-census] slots={s}/{} bones={b}/{MAX_PALETTE_BONES} peak={ps}/{pb} | \
-         doodad={}({}) parked={}({}) unit={}({}) rider={}({}) rigid={rigid} other={}({}) | \
-         bones/slot ≤2:{} 3-4:{} 5-8:{} 9-16:{} 17-32:{} 33+:{} | \
-         denied +{denied} | probes {p_live}/{p_peak} of {}",
-        MAX_RIG_SLOTS - 1,
-        doodad.0,
-        doodad.1,
-        doodad_parked.0,
-        doodad_parked.1,
-        unit.0,
-        unit.1,
-        rider.0,
-        rider.1,
-        other.0,
-        other.1,
-        hist[0],
-        hist[1],
-        hist[2],
-        hist[3],
-        hist[4],
-        hist[5],
-        crate::lighting::MAX_PROP_PROBES,
-    );
-}
-
 pub fn plugin(app: &mut App) {
     app.init_resource::<RigPalettes>()
         .init_resource::<RigPaletteExtract>()
         .init_resource::<RigPaletteMirrors>()
         .add_plugins(ExtractResourcePlugin::<RigPaletteExtract>::default())
         .add_plugins(ExtractResourcePlugin::<RigPaletteMirrors>::default())
-        .add_systems(Update, census_rig_palettes)
+        .add_systems(First, begin_rig_palette_frame)
         .add_systems(
             PostUpdate,
             (
@@ -1154,11 +1156,13 @@ pub fn plugin(app: &mut App) {
                 publish_rig_palettes,
             )
                 .chain()
-                // After the last joint-world writer: propagation, then the billboard joint pass,
-                // which rewrites joint `GlobalTransform`s in place. After this frame's inherited
-                // visibility too, so a rig revealed this frame is written before it draws.
-                .after(crate::billboard::BillboardPlace)
-                .after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
+                // The world render's slot (`0x4f8ea0` at `0x4fb03d`), which draws the world's M2
+                // scene (`0x823cb0` at `0x4f911d`).
+                .in_set(crate::schedule::WorldWork::Render),
+            // After the last joint-world writer, the billboard joint pass in the world update
+            // (`WorldWork::Update` runs first), which rewrites joint `GlobalTransform`s in
+            // place. The scene's shows and hides are in too
+            // (`WorldWork::Scene`), so a rig revealed this frame is written before it draws.
         );
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render.add_systems(
@@ -1207,6 +1211,83 @@ pub fn spawn_joints(
 mod tests {
     use super::*;
 
+    /// Rows a render writer poses after the frame's scheduled publish reach the extract in the
+    /// same call (`publish_now`), appended to the ranges the scheduled publish already handed
+    /// over, so this frame's upload draws both.
+    #[test]
+    fn publish_now_hands_late_rows_to_extraction() {
+        let mut p = RigPalettes::default();
+        let mut out = RigPaletteExtract::default();
+        let first = RigSkin::allocate_bones(&mut p, 1, Handle::default()).unwrap();
+        let rows = [[[2.0, 0.0, 0.0, 0.0]; 3]];
+        p.write_rig_rows(&first, &rows, Vec3::ZERO);
+        publish_into(&mut p, &mut out);
+        let scheduled_ptr = Arc::as_ptr(&out.dirty);
+        assert_eq!(out.dirty.len(), 1, "the scheduled range is published");
+        assert!(p.dirty.is_empty(), "and drained from the main world");
+        let second = RigSkin::allocate_bones(&mut p, 1, Handle::default()).unwrap();
+        let late = [[[0.0, 3.0, 0.0, 0.0]; 3]];
+        p.write_rig_rows(&second, &late, Vec3::ZERO);
+        let mut world = World::new();
+        world.insert_resource(p);
+        world.insert_resource(out);
+        publish_now(&mut world);
+        let out = world.resource::<RigPaletteExtract>();
+        assert_eq!(out.dirty.len(), 2, "both the scheduled and late ranges");
+        assert_ne!(
+            Arc::as_ptr(&out.dirty),
+            scheduled_ptr,
+            "a fresh list so the upload's pointer check fires"
+        );
+        assert_eq!(out.rows[0], [2.0, 0.0, 0.0, 0.0], "the scheduled row");
+        assert_eq!(out.rows[3], [0.0, 3.0, 0.0, 0.0], "the late row");
+        assert!(
+            world.resource::<RigPalettes>().dirty.is_empty(),
+            "and drained from the main world"
+        );
+    }
+
+    /// A late publish with a table bump but no new rows keeps the frame's published ranges.
+    #[test]
+    fn a_late_table_bump_keeps_the_published_ranges() {
+        let mut p = RigPalettes::default();
+        let mut out = RigPaletteExtract::default();
+        let first = RigSkin::allocate_bones(&mut p, 1, Handle::default()).unwrap();
+        let rows = [[[2.0, 0.0, 0.0, 0.0]; 3]];
+        p.write_rig_rows(&first, &rows, Vec3::ZERO);
+        publish_into(&mut p, &mut out);
+        let ptr = Arc::as_ptr(&out.dirty);
+        let _other = RigSkin::allocate_bones(&mut p, 1, Handle::default()).unwrap();
+        assert!(p.dirty.is_empty(), "a table-only bump has no new rows");
+        let mut world = World::new();
+        world.insert_resource(p);
+        world.insert_resource(out);
+        publish_now(&mut world);
+        let out = world.resource::<RigPaletteExtract>();
+        assert_eq!(out.dirty.len(), 1, "the published range survives");
+        assert_eq!(Arc::as_ptr(&out.dirty), ptr, "unchanged list untouched");
+        assert_eq!(
+            out.table_generation,
+            world.resource::<RigPalettes>().table_generation,
+            "the table bump still reaches extraction"
+        );
+    }
+
+    /// A new frame's publish starts a fresh range list instead of appending to the last frame's.
+    #[test]
+    fn the_next_frames_publish_replaces_the_range_list() {
+        let mut p = RigPalettes::default();
+        let mut out = RigPaletteExtract::default();
+        let first = RigSkin::allocate_bones(&mut p, 1, Handle::default()).unwrap();
+        p.write_rig_rows(&first, &[[[1.0, 0.0, 0.0, 0.0]; 3]], Vec3::ZERO);
+        publish_into(&mut p, &mut out);
+        p.frame += 1;
+        p.write_rig_rows(&first, &[[[5.0, 0.0, 0.0, 0.0]; 3]], Vec3::ZERO);
+        publish_into(&mut p, &mut out);
+        assert_eq!(out.dirty.len(), 1, "only the new frame's range");
+        assert_eq!(out.rows[0], [5.0, 0.0, 0.0, 0.0]);
+    }
+
     /// A hidden rig's moving joint writes nothing; the frame its holder shows writes the joint's
     /// pose of that frame, not the one it hid with.
     #[test]
@@ -1227,7 +1308,7 @@ mod tests {
         let slot = skin.slot;
         let holder = app
             .world_mut()
-            .spawn((skin, GlobalTransform::IDENTITY, InheritedVisibility::HIDDEN))
+            .spawn((skin, GlobalTransform::IDENTITY, Visibility::Hidden))
             .id();
         app.world_mut().entity_mut(joint).insert(RigJoint(holder));
         let at = |x: f32| GlobalTransform::from_translation(Vec3::new(x, 0.0, 0.0));
@@ -1253,12 +1334,65 @@ mod tests {
         app.update();
         app.world_mut()
             .entity_mut(holder)
-            .insert(InheritedVisibility::VISIBLE);
+            .insert(Visibility::Inherited);
         app.update();
         assert!(
             (row_x(&app) - 5.0).abs() < 1e-3,
             "shown: written at this frame's pose"
         );
+    }
+
+    /// A body the scene cull left out (`0x793205`) writes no rows, and one kept again is written
+    /// that frame at its live pose.
+    #[test]
+    fn a_culled_rigs_rows_wait_for_the_frame_its_cull_keeps_it() {
+        use crate::scene_list::SceneKept;
+        let mut app = App::new();
+        app.init_resource::<RigPalettes>()
+            .init_resource::<Assets<SkinnedMeshInverseBindposes>>()
+            .add_systems(Update, compute_rig_palettes);
+        let ibp = app
+            .world_mut()
+            .resource_mut::<Assets<SkinnedMeshInverseBindposes>>()
+            .add(SkinnedMeshInverseBindposes::from(vec![Mat4::IDENTITY]));
+        let joint = app.world_mut().spawn(GlobalTransform::IDENTITY).id();
+        let skin = {
+            let mut p = app.world_mut().resource_mut::<RigPalettes>();
+            RigSkin::allocate(&mut p, vec![joint], ibp).unwrap()
+        };
+        let slot = skin.slot;
+        // The rig under the body's root, as a mounted or tilted body carries it.
+        let root = app
+            .world_mut()
+            .spawn((Visibility::Inherited, SceneKept(false)))
+            .id();
+        let holder = app
+            .world_mut()
+            .spawn((
+                skin,
+                GlobalTransform::IDENTITY,
+                Visibility::Inherited,
+                ChildOf(root),
+            ))
+            .id();
+        app.world_mut().entity_mut(joint).insert(RigJoint(holder));
+        app.update();
+        app.world_mut().resource_mut::<RigPalettes>().dirty.clear();
+        *app.world_mut().get_mut::<GlobalTransform>(joint).unwrap() =
+            GlobalTransform::from_translation(Vec3::new(3.0, 0.0, 0.0));
+        app.update();
+        assert!(
+            app.world().resource::<RigPalettes>().dirty.is_empty(),
+            "culled: a moving joint writes nothing"
+        );
+        app.world_mut().entity_mut(root).insert(SceneKept(true));
+        app.update();
+        let row = app
+            .world()
+            .resource::<RigPalettes>()
+            .world_palette(slot, 1)
+            .unwrap()[0];
+        assert!((row.w_axis.x - 3.0).abs() < 1e-3, "kept: written");
     }
 
     #[test]

@@ -281,7 +281,7 @@ pub enum SessionEvent {
         guid: u64,
         position: [f32; 3],
         orientation: f32,
-        flags: u32,
+        flags: crate::messages::MoveFlags,
         /// Swim pitch in radians, up positive, `0.0` unless `MOVEFLAG_SWIMMING`; the reference's
         /// swim velocity basis includes it.
         pitch: f32,
@@ -293,6 +293,10 @@ pub enum SessionEvent {
         fall_time: u32,
         jump: Option<JumpInfo>,
         transport: Option<TransportPose>,
+        /// The second flags word, raw.
+        flags2: u16,
+        /// The spline elevation, `0.0` unless `SPLINE_ELEVATION` is set.
+        spline_elevation: f32,
     },
     /// A descriptor `Values` delta, only the changed fields; never empty (the codec drops those).
     ObjectValues { guid: u64, fields: ObjectFields },
@@ -300,6 +304,9 @@ pub enum SessionEvent {
     ObjectsRemoved(Vec<u64>),
     /// `NEAR_OBJECTS`: guids back in range, which revive from the staging table (`0x4d6f40`).
     ObjectsNear(Vec<u64>),
+    /// The end of one `SMSG_UPDATE_OBJECT`, after all its blocks: the objects it revived run their
+    /// re-enable handlers in revive order (`0x4d7202`).
+    ObjectUpdateEnd,
     /// `SMSG_DESTROY_OBJECT`: the reference frees it at once, no fade; a respawn is a fresh create.
     ObjectDestroyed(u64),
     /// `SMSG_DESTROY_OBJECT` with its `onDeath` byte set, just ahead of that guid's
@@ -319,6 +326,9 @@ pub enum SessionEvent {
         transport: Option<u64>,
         /// The vehicle seat it rides, else `-1`.
         seat: i8,
+        /// Whether a vehicle exit is the unit's own (extra movement flag `0x40`), sent with every
+        /// move (`0x73f590`).
+        exit_voluntary: bool,
         start: [f32; 3],
         /// Echoed in `CMSG_MOVE_SPLINE_DONE` when the spline drives our own player.
         spline_id: u32,
@@ -335,8 +345,17 @@ pub enum SessionEvent {
         arc: Option<SplineArc>,
         /// `SPLINEFLAG_ORIENTATION_FIXED`: the unit keeps its facing along the path.
         facing_fixed: bool,
+        /// `SPLINEFLAG_FALLING` (`0x200`): Z drops by the fall curve from the start, down to the end.
+        falling: bool,
+        /// `SPLINEFLAG_ANIMATION`: the anim tier the unit takes along the path.
+        animation: Option<crate::messages::SplineAnimation>,
         /// `SPLINEFLAG_CYCLIC`: the path loops.
         cycle: Option<crate::messages::SplineCycle>,
+        /// The spline flags as sent; zero for a stop.
+        spline_flags: u32,
+        /// The points after `start` as the reference reads them, unaltered: a linear path's
+        /// waypoints then its end, a smooth path's points as sent; empty for a stop.
+        waypoints: Vec<[f32; 3]>,
     },
     /// Same-map teleport (`MSG_MOVE_TELEPORT_ACK`): the app snaps our player and echoes the ack.
     Teleport {
@@ -359,6 +378,8 @@ pub enum SessionEvent {
     TransferPending {
         map_id: u32,
         transport_entry: Option<u32>,
+        /// The map the transport leaves, sent with the entry: the ship loading screen's leg.
+        transport_map: Option<u32>,
     },
     /// `SMSG_TRANSFER_ABORTED`: the transfer to `map` is off (map full, no instance), with the
     /// third byte reasons 7 to 9 carry.
@@ -447,6 +468,9 @@ pub enum SessionEvent {
         spell_id: u32,
         cast_flags: u32,
         runes: crate::messages::CastRunes,
+        /// Off `SMSG_SPELL_START`, whose prediction alone is gated on the caster's
+        /// `UNIT_FIELD_FLAGS_2 & 0x100` (`0x8068a1`-`0x8068b3`); else off `SMSG_SPELL_GO`.
+        start: bool,
     },
     /// The saved equipment sets, whole (`SMSG_EQUIPMENT_SET_LIST`).
     EquipmentSetList(Vec<crate::messages::EquipmentSet>),
@@ -466,8 +490,6 @@ pub enum SessionEvent {
     CriteriaDeleted(u32),
     /// One completed achievement is gone (`SMSG_ACHIEVEMENT_DELETED`).
     AchievementDeleted(u32),
-    /// `SMSG_PET_UNLEARN_CONFIRM`: accept with `CMSG_PET_UNLEARN`; declining sends nothing.
-    PetUnlearnConfirm { trainer: u64, cost: u32 },
     /// The instance-boot clock (`SMSG_RAID_GROUP_ONLY`): a positive delay arms it
     /// (`INSTANCE_BOOT_START`), zero clears it (`INSTANCE_BOOT_STOP`) and shows `reason` 1 or 2.
     RaidGroupOnly { delay_ms: u32, reason: u32 },
@@ -587,6 +609,12 @@ pub enum SessionEvent {
         racial_leader: bool,
         /// The health and power multipliers, 0.0 on a miss.
         modifiers: (f32, f32),
+        /// The entries a kill also counts for, 0 for none.
+        kill_credits: [u32; 2],
+        /// The quest items it can drop, up to the first 0.
+        quest_items: [u32; 6],
+        /// `CreatureMovementInfo.dbc` id; 0 is none, and on a miss.
+        movement_id: u32,
     },
     /// `SMSG_GAMEOBJECT_QUERY_RESPONSE`, keyed by template `entry`; `data` is the type-specific
     /// raw tail. An unknown entry still fires, every field zero or empty.
@@ -595,7 +623,13 @@ pub enum SessionEvent {
         type_id: u32,
         display_id: u32,
         name: String,
+        /// Open-lock cast bar text (`+0xc`, `0x70ba70`).
+        open_text: String,
+        /// Close-lock cast bar text (`+0x10`, `0x70ba90`).
+        close_text: String,
         data: [i32; 24],
+        /// The quest items the object can drop, up to the first 0.
+        quest_items: [u32; 6],
     },
     /// `SMSG_GAMEOBJECT_CUSTOM_ANIM`: the reference arms substate `8 + anim_id`, AnimationData
     /// 153..156 (Custom0..3), and rejects `anim_id >= 4`. A fishing bobber's bite sends 0.
@@ -681,12 +715,13 @@ pub enum SessionEvent {
     /// and the refused spell for reasons 2 and 3 (0 when absent).
     PetActionFeedback { reason: u8, spell: u32 },
     /// The pet's cast refusal (`SMSG_PET_CAST_FAILED`); it never touches our own cast state.
-    /// `reason` is in the shared numbering, `arg` the first argument word when sent.
+    /// `reason` is in the shared numbering, `arg` and `arg2` the argument words when sent.
     PetCastFailed {
         cast_count: u8,
         spell_id: u32,
         reason: u8,
         arg: Option<u32>,
+        arg2: Option<u32>,
         /// The reason byte as sent, which the end-cast tests raw (`0x7feeb0`).
         wire_reason: u8,
     },
@@ -821,7 +856,12 @@ pub enum SessionEvent {
         spell_id: u32,
         cast_flags: u32,
         cast_time_ms: u32,
+        /// The cast's object target, a unit's or a GameObject's guid.
         target: Option<u64>,
+        /// The wire `SpellCastTargets` mask (`0x806a6c` tests `TARGET_FLAG_UNIT`, `0x2`).
+        target_mask: u32,
+        /// The `CAST_FLAG_POWER_LEFT_SELF` (`0x800`) word (`0x806742`).
+        power: Option<u32>,
         /// The `CAST_FLAG_AMMO` tail: nocked ammo for any caster.
         ammo_display_id: Option<u32>,
         /// The `CAST_FLAG_IMMUNITY` tail, `(school, mechanic)`.
@@ -850,6 +890,8 @@ pub enum SessionEvent {
         /// The ground point (`TARGET_FLAG_DEST_LOCATION`, raw WoW) and its transport guid or 0;
         /// with a transport the point is in its frame. The lasting effect is a DynamicObject.
         dest: Option<([f32; 3], u64)>,
+        /// The `CAST_FLAG_POWER_LEFT_SELF` (`0x800`) word (`0x80e30c`).
+        power: Option<u32>,
         /// The ammo block, `(displayId, inventoryType)` (`CAST_FLAG_AMMO`).
         ammo: Option<(u32, u32)>,
         /// The cast item when the first guid is not the caster; the item cooldown keys on it.
@@ -1397,6 +1439,8 @@ pub enum SessionEvent {
     GroupList {
         group_type: u8,
         own_flags: u8,
+        /// The unmodified header byte stored for the party (`0x6d8f83`).
+        own_assignments: u8,
         /// Our own LFG role bits, as [`GroupMemberEntry::roles`].
         own_roles: u8,
         members: Vec<GroupMemberEntry>,

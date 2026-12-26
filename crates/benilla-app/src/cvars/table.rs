@@ -386,6 +386,10 @@ pub(crate) const REGISTERED_WOTLK: &[Registered] = &[
         "the first-run projected-textures pass (`0x78ddf0`) writes \"1\" on any pixel-shader \
          target past 2 when `videoOptionsVersion` is below 2, which a fresh install's is",
     ),
+    // `showfootprints` ("1", registered at `0x78e68b`, callback `0x78d8f0`: bit `0x400` of the
+    // world's enable word), which gates a step's print and nothing else of it (`0x723b02`). The
+    // knob is `crate::footfall::FootfallSwitches::prints`.
+    same("showfootprints", "1"),
     // `textureFilteringMode` (`0x4047e0`, "1", callback `0x4023c0`: refused outside [0, 5]), read
     // once at engine start into the filter and the anisotropy (`0xab6128`, `0xab6140`). The
     // first-run pass writes "1" from the hardware row's trilinear bit, which every fallback row
@@ -557,8 +561,7 @@ pub(crate) const REGISTERED_WOTLK: &[Registered] = &[
     same("accountName", "").hidden(),
     // The rest of the game UI's CVar registration (`0x51d9b0`), `0x51da34`-`0x51f41b` in site
     // order, each at its registered string; flags 0x20 are per character. The stock interface reads
-    // and writes them; the engine readers of `unitHighlights` and `threatWorldText` have no
-    // counterpart here.
+    // and writes them.
     same("autoStand", "1").per_account(),
     same("autoDismount", "1").per_account(),
     same("autoUnshift", "1").per_account(),
@@ -714,6 +717,9 @@ pub(crate) const REGISTERED: &[Registered] = &[
     // `benilla_world::view::stamp_near_clip` is that. The callback's derived global has no reader.
     // pfUI's `hdgraphic` writes 0.06..0.30, inside `[0.01, 0.33]`.
     same("nearclip", "0.1"),
+    // `horizonFarclipScale` (`0x78e400`, "4.0", callback `0x78d7c0`): the horizon's reach as a
+    // multiple of the far clip, clamped to [3, 6]; the knob is `ViewDistance::set_horizon_scale`.
+    same("horizonFarclipScale", "4.0"),
     // `deselectOnClick` (`0x51d9cf`, "1"), the Controls panel's Sticky Targeting shown inverted:
     // a bare world or terrain left-click clears the target (`0x5278c0`, `0x527360`).
     same("deselectOnClick", "1").per_account(),
@@ -731,72 +737,158 @@ pub(crate) const REGISTERED: &[Registered] = &[
     same("ShowAllSpellRanks", "1").per_account(),
     // `autoFilledMultiCastSlots` (`0x51f38b`, default `0x9e14a0` "0"): elements the bar seeded.
     same(crate::spell::multicast::CVAR_AUTO_FILLED, "0"),
-    // The five saved camera views and the live index, at the reference's names and default strings;
-    // owned by [`crate::player::camera_view`]. Registered so a `SaveView` persists.
+    // The eight saved camera views (`0x5fdcb3`, names `0xad1b54` × `0xad1b74`, defaults `0xad1ba8`,
+    // flags `0x50` per account and hidden from Lua) and the live index `cameraView` (`0x5fdc3c`,
+    // flags `0x10`, default `"2"` at `0xad1b90`); owned by [`crate::player::camera_view`].
     same(
         crate::player::camera_view::CVAR_ACTIVE_VIEW,
         crate::player::camera_view::ACTIVE_VIEW_DEFAULT,
-    ),
+    )
+    .per_account(),
     same(
         crate::player::camera_view::VIEW_CVARS[0][0],
         crate::player::camera_view::VIEW_DEFAULTS[0][0],
-    ),
+    )
+    .per_account()
+    .hidden(),
     same(
         crate::player::camera_view::VIEW_CVARS[0][1],
         crate::player::camera_view::VIEW_DEFAULTS[0][1],
-    ),
+    )
+    .per_account()
+    .hidden(),
     same(
         crate::player::camera_view::VIEW_CVARS[0][2],
         crate::player::camera_view::VIEW_DEFAULTS[0][2],
-    ),
+    )
+    .per_account()
+    .hidden(),
     same(
         crate::player::camera_view::VIEW_CVARS[1][0],
         crate::player::camera_view::VIEW_DEFAULTS[1][0],
-    ),
+    )
+    .per_account()
+    .hidden(),
     same(
         crate::player::camera_view::VIEW_CVARS[1][1],
         crate::player::camera_view::VIEW_DEFAULTS[1][1],
-    ),
+    )
+    .per_account()
+    .hidden(),
     same(
         crate::player::camera_view::VIEW_CVARS[1][2],
         crate::player::camera_view::VIEW_DEFAULTS[1][2],
-    ),
+    )
+    .per_account()
+    .hidden(),
     same(
         crate::player::camera_view::VIEW_CVARS[2][0],
         crate::player::camera_view::VIEW_DEFAULTS[2][0],
-    ),
+    )
+    .per_account()
+    .hidden(),
     same(
         crate::player::camera_view::VIEW_CVARS[2][1],
         crate::player::camera_view::VIEW_DEFAULTS[2][1],
-    ),
+    )
+    .per_account()
+    .hidden(),
     same(
         crate::player::camera_view::VIEW_CVARS[2][2],
         crate::player::camera_view::VIEW_DEFAULTS[2][2],
-    ),
+    )
+    .per_account()
+    .hidden(),
     same(
         crate::player::camera_view::VIEW_CVARS[3][0],
         crate::player::camera_view::VIEW_DEFAULTS[3][0],
-    ),
+    )
+    .per_account()
+    .hidden(),
     same(
         crate::player::camera_view::VIEW_CVARS[3][1],
         crate::player::camera_view::VIEW_DEFAULTS[3][1],
-    ),
+    )
+    .per_account()
+    .hidden(),
     same(
         crate::player::camera_view::VIEW_CVARS[3][2],
         crate::player::camera_view::VIEW_DEFAULTS[3][2],
-    ),
+    )
+    .per_account()
+    .hidden(),
     same(
         crate::player::camera_view::VIEW_CVARS[4][0],
         crate::player::camera_view::VIEW_DEFAULTS[4][0],
-    ),
+    )
+    .per_account()
+    .hidden(),
     same(
         crate::player::camera_view::VIEW_CVARS[4][1],
         crate::player::camera_view::VIEW_DEFAULTS[4][1],
-    ),
+    )
+    .per_account()
+    .hidden(),
     same(
         crate::player::camera_view::VIEW_CVARS[4][2],
         crate::player::camera_view::VIEW_DEFAULTS[4][2],
-    ),
+    )
+    .per_account()
+    .hidden(),
+    same(
+        crate::player::camera_view::VIEW_CVARS[5][0],
+        crate::player::camera_view::VIEW_DEFAULTS[5][0],
+    )
+    .per_account()
+    .hidden(),
+    same(
+        crate::player::camera_view::VIEW_CVARS[5][1],
+        crate::player::camera_view::VIEW_DEFAULTS[5][1],
+    )
+    .per_account()
+    .hidden(),
+    same(
+        crate::player::camera_view::VIEW_CVARS[5][2],
+        crate::player::camera_view::VIEW_DEFAULTS[5][2],
+    )
+    .per_account()
+    .hidden(),
+    same(
+        crate::player::camera_view::VIEW_CVARS[6][0],
+        crate::player::camera_view::VIEW_DEFAULTS[6][0],
+    )
+    .per_account()
+    .hidden(),
+    same(
+        crate::player::camera_view::VIEW_CVARS[6][1],
+        crate::player::camera_view::VIEW_DEFAULTS[6][1],
+    )
+    .per_account()
+    .hidden(),
+    same(
+        crate::player::camera_view::VIEW_CVARS[6][2],
+        crate::player::camera_view::VIEW_DEFAULTS[6][2],
+    )
+    .per_account()
+    .hidden(),
+    same(
+        crate::player::camera_view::VIEW_CVARS[7][0],
+        crate::player::camera_view::VIEW_DEFAULTS[7][0],
+    )
+    .per_account()
+    .hidden(),
+    same(
+        crate::player::camera_view::VIEW_CVARS[7][1],
+        crate::player::camera_view::VIEW_DEFAULTS[7][1],
+    )
+    .per_account()
+    .hidden(),
+    same(
+        crate::player::camera_view::VIEW_CVARS[7][2],
+        crate::player::camera_view::VIEW_DEFAULTS[7][2],
+    )
+    .per_account()
+    .hidden(),
     same("mouseInvertPitch", "0").per_account(),
     // `autoLootDefault` (`0x51db43`, "0"): a loot opens without the auto-loot modifier's sweep.
     same("autoLootDefault", "0").per_account(),
@@ -895,6 +987,8 @@ pub(crate) const REGISTERED: &[Registered] = &[
     // Enhanced Tooltips (`UIOptionsFrame.lua:15`), registered "1"; read only by the stock
     // interface.
     same("UberTooltips", "1").per_account(),
+    // The target's ring (`0x7460d9`, flags 0), read at each draw (`0x743ef9`).
+    same("ObjectSelectionCircle", "1"),
     // `chatBubbles` (`0x51e16a`) and `chatBubblesParty` (`0x51e192`), both "1".
     same("ChatBubbles", "1").per_account(),
     same("ChatBubblesParty", "1").per_account(),
@@ -959,14 +1053,6 @@ pub(crate) const REGISTERED: &[Registered] = &[
          the desktop's own mode",
     )
     .latched(),
-    // benilla's own: a body pane's doll renders at half the frame rate while the pane is open; the
-    // reference draws it in the main pass. The knob is [`crate::portrait::PaneRate`].
-    ours(
-        "boothHalfRate",
-        "1",
-        "benilla's own — the reference draws its doll inside the main pass and has no \
-         second view to rate-limit",
-    ),
     // `gxMultisample` (flags 3). The reference formats its default from field 21 of the
     // `VideoHardware.dbc` row the hardware detection matches, which is 1, no multisampling, on
     // every fallback row a modern GPU reaches. The knob is [`benilla_world::view::MsaaSetting`],
@@ -1031,7 +1117,7 @@ pub(crate) const REGISTERED: &[Registered] = &[
     // reads 0, and the device skips it while windowed; `DesktopGamma` 1 puts the desktop's own ramp
     // back. The knob is [`crate::ui_gamma::DisplayGamma`], the same curve in the composite pass.
     // Spelled "1.000000" because `SetGamma 0x54ea90` formats with `"%f"`, and Restore Defaults must
-    // compare equal to the default; [`sync_cvars`] seeds it the same way.
+    // compare equal to the default; [`super::seed_vm`] seeds it the same way.
     same("gamma", "1.000000"),
     same("DesktopGamma", "0"),
     // ── The stock Video Options window's other boxes (`OptionsFrame.lua:5-22`) ───────────────────
@@ -1137,4 +1223,7 @@ pub(crate) const REGISTERED: &[Registered] = &[
     // writes a Targa, anything else a JPEG, at quality 1..10 ([`crate::screenshot`]).
     same("screenshotFormat", "jpeg"),
     same("screenshotQuality", "3"),
+    // `taintLog` (`0x52a9a6`, default "0", callback `0x52a930`): values >= 1 log taint events to
+    // `Logs\taint.log` (`0x518920`).
+    same("taintLog", "0"),
 ];

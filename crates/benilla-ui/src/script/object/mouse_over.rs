@@ -47,14 +47,11 @@ fn hit(
         && y < edge(rect.top) + off(top)
 }
 
-/// Whether `h` or an ancestor is the source of a started mouse drag.
+/// Whether `h` or an ancestor has a started mouse drag.
 fn frame_dragging(model: &Model, h: FrameHandle) -> bool {
-    let Some(source) = model.drag.as_ref().filter(|d| d.started).map(|d| d.source) else {
-        return false;
-    };
     let mut at = Some(h);
     while let Some(f) = at {
-        if f == source {
+        if model.drag.get(&f).is_some_and(|r| r.started) {
             return true;
         }
         at = model.arena.frame(f).and_then(|fr| fr.parent);
@@ -119,6 +116,29 @@ pub(in crate::script) fn install_region(lua: &Lua, m: &Table) -> mlua::Result<()
 mod tests {
 
     use crate::script::UiScript;
+
+    /// A `0 / 0` offset, as `ExhaustionTick_OnEvent` computes with no next-level XP
+    /// (`MainMenuBar.lua`), leaves a NaN edge: the layout settles in a few rounds instead of
+    /// re-solving every round to its cap, so the per-frame `IsMouseOver` returns.
+    #[test]
+    fn a_nan_offset_settles_the_layout() {
+        let ui = UiScript::new().unwrap();
+        ui.run(
+            "F = CreateFrame('Frame', nil, UIParent)
+             F:SetWidth(10) F:SetHeight(10)
+             F:SetPoint('CENTER', UIParent, 'LEFT', 0 / 0, 0)
+             T = F:CreateTexture() T:SetAllPoints(F)",
+        )
+        .unwrap();
+        let before = ui.layout_rounds();
+        assert!(!ui.eval::<bool>("return F:IsMouseOver()").unwrap());
+        assert!(!ui.eval::<bool>("return T:IsMouseOver()").unwrap());
+        assert!(
+            ui.layout_rounds() - before <= 4,
+            "{} rounds",
+            ui.layout_rounds() - before
+        );
+    }
 
     #[test]
     fn the_offsets_move_the_edges_the_cursor_is_tested_against() {

@@ -3,6 +3,7 @@
 //! forward for our own mover and the corpse-guid latch's hooks on the object lifecycle, called
 //! from the drain's object arms.
 
+use crate::ui_chat::ChatSink as _;
 use benilla_protocol::{EntityKind, MoveMode, ObjectFields, SessionEvent, SessionEventKind};
 use benilla_ui::script::ScriptValue;
 use bevy::prelude::*;
@@ -26,8 +27,6 @@ pub(super) fn register(app: &mut App) {
         .net_handler(K::CorpseNotInInstance, on_corpse_not_in_instance)
         .net_handler(K::CorpseReclaimDelay, on_corpse_reclaim_delay)
         .net_handler(K::ResurrectRequest, on_resurrect_request)
-        .net_handler(K::PlayerName, on_resurrect_name)
-        .net_handler(K::PlayerNameMiss, on_resurrect_name)
         .net_handler(K::SpiritHealerConfirm, on_spirit_healer_confirm)
         .net_handler(K::DurabilityDamageDeath, on_durability_damage_death)
         .net_handler(K::MoveMode, on_move_mode)
@@ -122,15 +121,16 @@ fn on_death_refresh(
 }
 
 /// `SMSG_CORPSE_NOT_IN_INSTANCE`: the message display's `ERR_CORPSE_IS_NOT_IN_INSTANCE`
-/// (`0x526530`).
+/// (`0x526530`), in the handler's turn.
 fn on_corpse_not_in_instance(
     In(ev): In<SessionEvent>,
-    mut errors: ResMut<crate::ui_action::UiErrorKeys>,
+    mut ui: ResMut<crate::ui_script::live::UiEvents>,
 ) {
     if let SessionEvent::CorpseNotInInstance = ev {
-        errors.0.push(crate::ui_action::UiError::key(
-            "ERR_CORPSE_IS_NOT_IN_INSTANCE",
-        ));
+        crate::ui_action::signals::SignalSink::line(
+            &mut *ui,
+            crate::ui_action::UiError::key("ERR_CORPSE_IS_NOT_IN_INSTANCE"),
+        );
     }
 }
 
@@ -160,6 +160,7 @@ fn on_resurrect_request(
     mut globals: ResMut<DeathGlobals>,
     mut ui: ResMut<UiEvents>,
     names: Res<crate::names::NameCache>,
+    mut name_waits: Option<ResMut<crate::names::NameWaits>>,
     net: Res<NetCommands>,
 ) {
     if let SessionEvent::ResurrectRequest {
@@ -171,8 +172,19 @@ fn on_resurrect_request(
     {
         let dead_or_ghost = self_q.single().ok().map(|s| s.0.is_dead_or_ghost());
         let unnamed = name.is_empty();
+        // The cache by guid, asked once on a miss, whatever the packet names (`0x515950`).
+        let offerer = names.resolve(caster, &net).map(str::to_owned);
+        // A miss links the offer's callback on the caster's record (`0x6dbc60`).
+        if offerer.is_none() {
+            if let Some(waits) = name_waits.as_deref_mut() {
+                waits.wait_once(
+                    crate::names::NameKey::Player(caster),
+                    crate::names::NameWait::Resurrect,
+                );
+            }
+        }
         let ask = if unnamed {
-            names.resolve(caster, &net).map(str::to_owned)
+            offerer.clone()
         } else {
             Some(name.clone())
         };
@@ -182,6 +194,7 @@ fn on_resurrect_request(
             sickness,
             has_timer,
             awaiting_name: unnamed && ask.is_none(),
+            offerer,
         });
         if let Some(name) = ask.filter(|n| !n.is_empty() && dead_or_ghost == Some(true)) {
             ui.fire("RESURRECT_REQUEST", vec![ScriptValue::Str(name)]);
@@ -189,25 +202,30 @@ fn on_resurrect_request(
     }
 }
 
-/// The name answer an unnamed offer waits on (`0x6dbc60`): a name asks while we are dead or a
-/// ghost; a miss clears the offer.
-fn on_resurrect_name(
-    In(ev): In<SessionEvent>,
-    self_q: Query<&ObjectStore, With<SelfPlayer>>,
-    mut globals: ResMut<DeathGlobals>,
-    mut ui: ResMut<UiEvents>,
-) {
-    use benilla_protocol::messages::NameQueryMiss;
-    let (guid, name) = match ev {
-        SessionEvent::PlayerName { guid, name, .. } => (guid, Some(name)),
-        // A retry asks again and keeps waiting; the placeholder lands as `"?"`.
-        SessionEvent::PlayerNameMiss { guid, miss } => match miss {
-            NameQueryMiss::Retry => return,
-            NameQueryMiss::Placeholder => (guid, Some("?".to_owned())),
-            NameQueryMiss::Deny => (guid, None),
-        },
-        _ => return,
+/// The offer's callback at its turn on the caster's record (`0x6dbc60`): a found record names the
+/// offerer and, for an unnamed offer, asks while we are dead or a ghost; a denial clears an unnamed
+/// offer.
+pub(crate) fn resurrect_name_callback(world: &mut World, guid: u64, found: bool) {
+    let name = found.then(|| {
+        world
+            .get_resource::<crate::names::NameCache>()
+            .and_then(|n| n.peek(guid))
+            .unwrap_or_default()
+            .to_owned()
+    });
+    let dead_or_ghost = world
+        .query_filtered::<&ObjectStore, With<SelfPlayer>>()
+        .single(world)
+        .is_ok_and(|s| s.0.is_dead_or_ghost());
+    let Some(mut globals) = world.get_resource_mut::<DeathGlobals>() else {
+        return;
     };
+    if let (Some(offer), Some(name)) = (
+        globals.resurrect.as_mut().filter(|o| o.caster == guid),
+        name.as_ref(),
+    ) {
+        offer.offerer = Some(name.clone());
+    }
     let Some(offer) = globals
         .resurrect
         .as_mut()
@@ -220,9 +238,10 @@ fn on_resurrect_name(
         globals.resurrect = None;
         return;
     };
-    let dead_or_ghost = self_q.single().is_ok_and(|s| s.0.is_dead_or_ghost());
     if !name.is_empty() && dead_or_ghost {
-        ui.fire("RESURRECT_REQUEST", vec![ScriptValue::Str(name)]);
+        world
+            .resource_mut::<UiEvents>()
+            .fire("RESURRECT_REQUEST", vec![ScriptValue::Str(name)]);
     }
 }
 
@@ -249,7 +268,10 @@ fn on_spirit_healer_confirm(
     }
 }
 
-fn on_durability_damage_death(In(ev): In<SessionEvent>, mut log: ResMut<crate::ui_chat::ChatLog>) {
+fn on_durability_damage_death(
+    In(ev): In<SessionEvent>,
+    mut log: ResMut<crate::ui_script::live::UiEvents>,
+) {
     if let SessionEvent::DurabilityDamageDeath = ev {
         durability_damage_death(&mut log);
     }
@@ -288,6 +310,8 @@ fn on_move_mode(
             &mut death_net,
             &mut out,
         );
+        // Queued on its unit in this step (`0x6eeff0`).
+        commands.queue(crate::player::receive_server_moves);
         unit_move_mode(
             guid,
             mode,
@@ -388,7 +412,7 @@ fn death_release_loc(map: i32, position: [f32; 3], ghost: Option<bool>, death_ne
 
 /// `SMSG_DURABILITY_DAMAGE_DEATH`, the 10% death durability loss: a `CHAT_MSG_COMBAT_MISC_INFO`
 /// line with no arguments, not an error; the body is ignored.
-fn durability_damage_death(log: &mut crate::ui_chat::ChatLog) {
+fn durability_damage_death(log: &mut crate::ui_script::live::UiEvents) {
     use crate::ui_chat::combat;
     log.push_combat(combat::ready(
         crate::ui_chat::ChatEventKind::CombatMiscInfo,
@@ -401,6 +425,7 @@ fn durability_damage_death(log: &mut crate::ui_chat::ChatLog) {
 /// the controller ([`crate::player::wire_in`]), which applies and acks those naming the unit it
 /// moves: our own body or a possessed one (`0x732450` resolves any unit by guid). Our own
 /// water-walk is also mirrored into [`DeathNet`] as a ghost cue.
+/// One acked event each (`0x6eed70`, `0x6eee50`, `0x6eeef0`, `0x6ef060`, `0x6ef150`, `0x6ee690`).
 fn move_mode(
     m: MoveModeMessage,
     self_guid: &SelfGuid,
@@ -470,7 +495,9 @@ mod tests {
         w.init_resource::<DeathNet>();
         w.init_resource::<Messages<MoveModeMessage>>();
         w.init_resource::<crate::net::ForcedMoveArrivals>();
-        let eye = w.spawn(UnitMoveModes(0x1000)).id();
+        let eye = w
+            .spawn(UnitMoveModes(crate::creature_anim::move_flags::ROOT))
+            .id();
         let mut index = GuidIndex::default();
         index.0.insert(EYE, eye);
         w.insert_resource(index);
@@ -546,8 +573,11 @@ mod tests {
         send(&mut w, EYE, MoveMode::Root, false);
         send(&mut w, EYE, MoveMode::CanFly, true);
         let word = w.entity(eye).get::<UnitMoveModes>().unwrap().0;
-        assert_eq!(word & 0x1000, 0, "unrooted, so its launch path is taken");
-        assert_ne!(word & MoveMode::CanFly.flag(), 0);
+        assert!(
+            !word.intersects(crate::creature_anim::move_flags::ROOT),
+            "unrooted, so its launch path is taken"
+        );
+        assert!(word.intersects(MoveMode::CanFly.flag()));
         let forwarded = w.resource::<Messages<MoveModeMessage>>().len();
         assert_eq!(
             forwarded, 2,
@@ -585,6 +615,7 @@ mod tests {
         w.init_resource::<DeathGlobals>();
         w.init_resource::<UiEvents>();
         w.init_resource::<crate::names::NameCache>();
+        w.init_resource::<crate::names::NameWaits>();
         w.init_resource::<Time<Real>>();
         w.spawn((
             SelfPlayer,
@@ -640,31 +671,21 @@ mod tests {
         w.run_system_once_with(on_resurrect_request, offer(""))
             .unwrap();
         assert!(fired(&mut w).is_empty(), "the name query is out");
-        let name = SessionEvent::PlayerName {
-            guid: 0x77,
-            name: "Priest".into(),
-            realm: String::new(),
-            race: 1,
-            gender: 0,
-            class: 5,
-            declensions: None,
+        let land = |w: &mut World, name: &str| {
+            w.resource_mut::<crate::names::NameCache>()
+                .insert_player(0x77, name.into(), None);
+            crate::names::run_waits_now(w, crate::names::NameKey::Player(0x77));
         };
-        w.run_system_once_with(on_resurrect_name, name.clone())
-            .unwrap();
+        land(&mut w, "Priest");
         assert_eq!(fired(&mut w), ["RESURRECT_REQUEST"]);
-        w.run_system_once_with(on_resurrect_name, name).unwrap();
+        land(&mut w, "Priest");
         assert!(fired(&mut w).is_empty(), "once per offer");
 
+        w.resource_mut::<crate::names::NameCache>()
+            .invalidate_player(0x77);
         w.run_system_once_with(on_resurrect_request, offer(""))
             .unwrap();
-        w.run_system_once_with(
-            on_resurrect_name,
-            SessionEvent::PlayerNameMiss {
-                guid: 0x77,
-                miss: benilla_protocol::messages::NameQueryMiss::Deny,
-            },
-        )
-        .unwrap();
+        land(&mut w, "");
         assert!(fired(&mut w).is_empty());
         assert!(w.resource::<DeathGlobals>().resurrect.is_none());
     }

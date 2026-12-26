@@ -105,7 +105,12 @@ impl Plugin for StretchPlugin {
             every,
             ..default()
         })
-        .add_systems(Update, (install_verbs, publish, drive).chain())
+        .add_systems(
+            Update,
+            (install_verbs, publish, drive)
+                .chain()
+                .in_set(crate::game_loop::Probe::Act),
+        )
         .add_systems(
             bevy::app::PreUpdate,
             press_keys
@@ -129,19 +134,17 @@ struct Stretch {
 }
 
 /// Installs the verbs into each new in-game VM.
-fn install_verbs(
-    mut stretch: ResMut<Stretch>,
-    (script, _live): (
-        Option<NonSendMut<benilla_ui::script::UiScript>>,
-        crate::ui_script::LendLive,
-    ),
-    self_player: Query<(), With<SelfPlayer>>,
-) {
-    let Some(script) = script else { return };
-    if self_player.is_empty() || stretch.installed_vm == script.session() {
+fn install_verbs(world: &mut World) {
+    let Some(script) = world
+        .get_non_send_resource::<benilla_ui::script::UiScript>()
+        .map(benilla_ui::script::UiScript::share)
+    else {
+        return;
+    };
+    if !super::in_world(world) || world.resource::<Stretch>().installed_vm == script.session() {
         return;
     }
-    stretch.installed_vm = script.session();
+    world.resource_mut::<Stretch>().installed_vm = script.session();
     let lua = script.lua();
     let g = lua.globals();
     let set = |name: &str, f: mlua::Result<mlua::Function>| match f {
@@ -255,35 +258,11 @@ fn press_keys(
     mut keys: ResMut<ButtonInput<KeyCode>>,
     mut events: MessageWriter<bevy::input::keyboard::KeyboardInput>,
 ) {
-    for (name, down) in shared(|s| std::mem::take(&mut s.keys)) {
-        let Some(key) = super::act::probe_key_by_name(&name) else {
-            warn!("stretch: no key named {name:?}");
-            continue;
-        };
-        let state = if down {
-            if keys.pressed(key) {
-                continue;
-            }
-            keys.press(key);
-            bevy::input::ButtonState::Pressed
-        } else {
-            if !keys.pressed(key) {
-                continue;
-            }
-            keys.release(key);
-            bevy::input::ButtonState::Released
-        };
-        events.write(bevy::input::keyboard::KeyboardInput {
-            key_code: key,
-            logical_key: bevy::input::keyboard::Key::Unidentified(
-                bevy::input::keyboard::NativeKey::Unidentified,
-            ),
-            state,
-            text: None,
-            repeat: false,
-            window: Entity::PLACEHOLDER,
-        });
-    }
+    crate::train::press(
+        shared(|s| std::mem::take(&mut s.keys)),
+        &mut keys,
+        &mut events,
+    );
 }
 
 /// Whether an object counts as alive for the `alive` verbs: a unit with health left, or any

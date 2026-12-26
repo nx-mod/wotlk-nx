@@ -6,9 +6,12 @@
 use std::collections::HashMap;
 
 use benilla_formats::ItemDisplayCatalog;
+use bevy::ecs::lifecycle::HookContext;
+use bevy::ecs::world::DeferredWorld;
 use bevy::prelude::*;
 
 use super::{DisplayModel, ModelHandle};
+use crate::scene_keys::SeatHidden;
 use benilla_assets::m2_url;
 
 mod resolve;
@@ -20,6 +23,31 @@ pub(super) use spawn::attach_held_items;
 mod swap;
 mod wait;
 pub(super) use wait::warn_unsettled_equipment;
+
+/// Our body's helm and cloak as `ShowHelm`/`ShowCloak` dressed it at the call, ahead of the
+/// server's `PLAYER_FLAGS` answer (`0x6e0e49`, `0x6dd10e`, `0x6e0f3d`, `0x6dd1d1`): per slot, the
+/// state asked for and the hide bit it was asked against, which holds while that bit does.
+#[derive(Resource, Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LocalWornDisplay {
+    /// The player the verb dressed, so another character's body never reads it.
+    pub(crate) guid: u64,
+    pub(crate) helm: Option<(bool, bool)>,
+    pub(crate) cloak: Option<(bool, bool)>,
+}
+
+impl LocalWornDisplay {
+    /// The `(helm, cloak)` hide bits the player `guid` dresses by, given its descriptor's.
+    pub(crate) fn hides(&self, guid: u64, helm: bool, cloak: bool) -> (bool, bool) {
+        if guid != self.guid {
+            return (helm, cloak);
+        }
+        let one = |slot: Option<(bool, bool)>, hidden: bool| match slot {
+            Some((show, at)) if at == hidden => !show,
+            _ => hidden,
+        };
+        (one(self.helm, helm), one(self.cloak, cloak))
+    }
+}
 
 /// The held-item descriptor slots, in vmangos `WeaponAttackType` order: mainhand, offhand, ranged.
 const HELD_SLOTS: usize = 3;
@@ -51,6 +79,8 @@ pub(crate) mod attach_id {
     /// the `$BWP` handler). The 0x18/0x19 the item-model loader takes pick a model directory, not
     /// an attach.
     pub(crate) const HAND_ARROW: u16 = 0x23;
+    /// Bullet, where a rifle-family `$BWR` latches its release (`0x732ede`).
+    pub(crate) const BULLET: u16 = 0x24;
     /// The worn quiver's attachment, the stowed mainhand two-hander's point.
     pub(crate) const QUIVER: u16 = 26;
 }
@@ -76,7 +106,24 @@ impl ItemDisplays {
     /// A carried item's icon (`0x70aa00`, `0x70a910`): `Item.dbc`'s display, display 0 with no
     /// row, ending on [`FALLBACK_ITEM_ICON`]. No template is read.
     pub(crate) fn carried_icon(&self, entry: u32) -> String {
-        self.icon(self.item_dbc.get(&entry).map_or(0, |r| r.display))
+        self.icon(self.dbc_display(entry))
+    }
+
+    /// `entry`'s `Item.dbc` display, 0 with no row.
+    pub(crate) fn dbc_display(&self, entry: u32) -> u32 {
+        self.item_dbc.get(&entry).map_or(0, |r| r.display)
+    }
+
+    /// The art of `entry`'s `Item.dbc` display (`0x70a910`), `None` with no row: `GetItemIcon`'s
+    /// read (`0x517020`), which answers nothing only then.
+    pub(crate) fn dbc_icon(&self, entry: u32) -> Option<String> {
+        self.item_dbc.get(&entry).map(|r| self.icon(r.display))
+    }
+
+    /// A visible item's display (`0x758e50`): the cached record's, else the `Item.dbc` row's by
+    /// entry, else 0.
+    pub(crate) fn visible_display(&self, cached: Option<u32>, entry: u32) -> u32 {
+        cached.unwrap_or_else(|| self.dbc_display(entry))
     }
 
     /// A display's inventory art (`0x70a910`), the `violenceLevel` read on its first lookup.
@@ -273,6 +320,42 @@ pub(crate) struct BoneAttach {
 pub(crate) struct HeldAttached {
     applied: HeldItems,
     spawned: [Option<Entity>; ATTACH_SLOTS],
+}
+
+/// The nocked ammo's slot in [`HeldAttached`], the `ammo` of [`ATTACH_SLOT_NAMES`].
+const AMMO_SLOT: usize = 6;
+
+/// The `$BWP` attach (`0x756675`): the latch's rise joins the ammo's model to the body, so it draws
+/// the frame its key fires.
+pub(crate) fn show_nocked_ammo(mut world: DeferredWorld, ctx: HookContext) {
+    seat_nocked_ammo(&mut world, ctx.entity, Visibility::Inherited);
+}
+
+/// The un-nock's detach (`$BWR` at `0x732f66`, the ranged mode's end at `0x72afe0`): the latch's
+/// fall takes the ammo's model off the body.
+pub(crate) fn hide_nocked_ammo(mut world: DeferredWorld, ctx: HookContext) {
+    seat_nocked_ammo(&mut world, ctx.entity, Visibility::Hidden);
+}
+
+/// Shows or hides `unit`'s spawned ammo root; a slot not spawned yet takes the latch at its spawn.
+fn seat_nocked_ammo(world: &mut DeferredWorld, unit: Entity, seat: Visibility) {
+    let Some(root) = world
+        .get::<HeldAttached>(unit)
+        .and_then(|a| a.spawned[AMMO_SLOT])
+    else {
+        return;
+    };
+    // A `Mut` write: the root is a chain-only node ([`benilla_world::vis_chain`]).
+    if let Some(mut vis) = world.get_mut::<Visibility>(root) {
+        if *vis != seat {
+            *vis = seat;
+        }
+    }
+    if seat == Visibility::Hidden {
+        world.commands().entity(root).insert(SeatHidden);
+    } else {
+        world.commands().entity(root).remove::<SeatHidden>();
+    }
 }
 
 impl HeldAttached {
@@ -615,6 +698,7 @@ mod held_weapon_tests {
             }],
             spine_bone: None,
             head_bone: None,
+            wheel_bones: [None; 8],
         };
         dm.attachments = ids
             .iter()
@@ -715,3 +799,74 @@ mod held_weapon_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod worn_display_tests {
+    use super::LocalWornDisplay;
+
+    /// Our body dresses as the verb left it while the bit it was asked against holds, the server's
+    /// answer moving the bit hands the slot back to it, and another player never reads it.
+    #[test]
+    fn the_local_worn_choice_holds_while_its_bit_does() {
+        let worn = LocalWornDisplay {
+            guid: 7,
+            helm: Some((false, false)),
+            cloak: Some((true, true)),
+        };
+        assert_eq!(
+            worn.hides(7, false, true),
+            (true, false),
+            "the asks, at the call"
+        );
+        assert_eq!(
+            worn.hides(7, true, false),
+            (true, false),
+            "the answers moved both bits"
+        );
+        assert_eq!(worn.hides(8, false, true), (false, true), "another player");
+        assert_eq!(
+            LocalWornDisplay::default().hides(7, true, false),
+            (true, false),
+            "no ask"
+        );
+    }
+}
+
+#[cfg(test)]
+mod nock_tests {
+    use bevy::prelude::*;
+
+    use super::{HeldAttached, AMMO_SLOT, ATTACH_SLOT_NAMES};
+    use crate::creature_anim::NockLatch;
+
+    /// The latch's rise shows the pre-spawned ammo root in the same apply, as `$BWP` attaches the
+    /// ammo's model inside its handler (`0x756675`); its fall hides it, the `$BWR` detach
+    /// (`0x732f66`). No frame passes between the key's handler and the arrow on the string.
+    #[test]
+    fn the_latch_shows_and_hides_the_ammo_root_in_its_own_apply() {
+        assert_eq!(ATTACH_SLOT_NAMES[AMMO_SLOT], "ammo");
+        let mut world = World::new();
+        let arrow = world.spawn(Visibility::Hidden).id();
+        let mut held = HeldAttached::default();
+        held.spawned[AMMO_SLOT] = Some(arrow);
+        let unit = world.spawn(held).id();
+        world.entity_mut(unit).insert(NockLatch);
+        assert_eq!(world.get::<Visibility>(arrow), Some(&Visibility::Inherited));
+        world.entity_mut(unit).remove::<NockLatch>();
+        assert_eq!(world.get::<Visibility>(arrow), Some(&Visibility::Hidden));
+    }
+
+    /// A unit whose ammo has not spawned yet takes the latch with nothing to seat.
+    #[test]
+    fn a_latch_without_a_spawned_ammo_root_seats_nothing() {
+        let mut world = World::new();
+        let unit = world.spawn(HeldAttached::default()).id();
+        world.entity_mut(unit).insert(NockLatch);
+        world.entity_mut(unit).remove::<NockLatch>();
+        assert!(world.get::<NockLatch>(unit).is_none());
+    }
+}
+
+#[cfg(test)]
+#[path = "nock_gate_tests.rs"]
+mod nock_gate_tests;

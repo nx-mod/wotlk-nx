@@ -155,23 +155,31 @@ impl ObjectFields {
             || self.unit_dynamic_flags() & UNIT_DYNFLAG_DEAD != 0
             || self.unit_stand_state() == STAND_STATE_DEAD
     }
-    /// Health as `UnitHealth` reads it: 0 under `UNIT_DYNFLAG_DEAD`, else the predicted copy
-    /// `SMSG_HEALTH_UPDATE` set (`0x71c2cb`), else raw. `UnitHealthMax` has no such gate, so a
-    /// feigning unit's bar shows empty.
-    pub fn unit_shown_health(&self) -> Option<u32> {
-        if self.unit_dynamic_flags() & UNIT_DYNFLAG_DEAD != 0 {
+    /// Health as `UnitHealth` (`0x60eb60`) reads it: 0 under `UNIT_DYNFLAG_DEAD` for a unit
+    /// outside our party/raid and its pets (`!in_group`, `0x512a30`), else the predicted copy
+    /// `SMSG_HEALTH_UPDATE` set (`0x71c2cb`), else raw. `UnitHealthMax` has no such gate.
+    pub fn unit_shown_health_for(&self, in_group: bool) -> Option<u32> {
+        if !in_group && self.unit_dynamic_flags() & UNIT_DYNFLAG_DEAD != 0 {
             return Some(0);
         }
         self.unit_predicted_health()
     }
-    /// Power as `UnitMana` reads it: 0 under `UNIT_DYNFLAG_DEAD`, else divided by
-    /// [`power_display_scale`]. Its `POWER_HEALTH` leg compares a zero-extended byte with -2, so it
-    /// never matches and is left out.
-    pub fn unit_shown_power(&self, ty: u8) -> Option<u32> {
-        if self.unit_dynamic_flags() & UNIT_DYNFLAG_DEAD != 0 {
+    /// Health as `UnitHealth` reads it for a unit outside our group (`0x60eb60`).
+    pub fn unit_shown_health(&self) -> Option<u32> {
+        self.unit_shown_health_for(false)
+    }
+    /// Power as `UnitPower` (`0x60ed40`) reads it: 0 under `UNIT_DYNFLAG_DEAD` for a unit outside
+    /// our party/raid and its pets (`!in_group`, `0x512a30`), else divided by
+    /// [`power_display_scale`].
+    pub fn unit_shown_power_for(&self, ty: u8, in_group: bool) -> Option<u32> {
+        if !in_group && self.unit_dynamic_flags() & UNIT_DYNFLAG_DEAD != 0 {
             return (ty < 7).then_some(0);
         }
         Some(self.unit_power(ty)? / power_display_scale(u32::from(ty)))
+    }
+    /// Power as `UnitPower` reads it for a unit outside our group (`0x60ed40`).
+    pub fn unit_shown_power(&self, ty: u8) -> Option<u32> {
+        self.unit_shown_power_for(ty, false)
     }
     /// Maximum power as `UnitManaMax` reads it: divided, with no dead gate.
     pub fn unit_shown_max_power(&self, ty: u8) -> Option<u32> {
@@ -204,6 +212,12 @@ impl ObjectFields {
     pub fn unit_anim_tier(&self) -> u8 {
         (self.get_u32(FIELD_UNIT_BYTES_1).unwrap_or(0) >> 24) as u8
     }
+    /// `UNIT_FIELD_HOVERHEIGHT`: how far above the floor a hovering unit rests (yd). A unit's
+    /// create and every write of the field copy it into the mover (`0x73fcc0`, `0x71ca10`); a
+    /// field never sent reads 0.0, as the zeroed descriptor does.
+    pub fn unit_hover_height(&self) -> f32 {
+        self.get_f32(FIELD_UNIT_HOVERHEIGHT).unwrap_or(0.0)
+    }
     /// `UNIT_FIELD_BYTES_1` byte 2, the visibility flags (AzerothCore `UnitStandFlags`).
     fn unit_vis_flags(&self) -> u8 {
         (self.get_u32(FIELD_UNIT_BYTES_1).unwrap_or(0) >> 16) as u8
@@ -232,8 +246,11 @@ impl ObjectFields {
         self.get_u32(FIELD_UNIT_AURASTATE).unwrap_or(0)
     }
 
-    /// `UNIT_FIELD_BYTES_2` byte 3, the shapeshift form (`0x71af70`).
+    /// `UNIT_FIELD_BYTES_2` byte 3, the shapeshift form, none while an early cancel stands (`0x71af70`).
     pub fn unit_shapeshift_form(&self) -> u8 {
+        if self.unit_form_suppressed() {
+            return 0;
+        }
         (self.get_u32(FIELD_UNIT_BYTES_2).unwrap_or(0) >> 24) as u8
     }
     /// `UNIT_FIELD_POWER1..7`: current power of type `ty`, on the wire's raw scale (`0x71c2e0`);

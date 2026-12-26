@@ -582,12 +582,6 @@ pub(crate) fn servers(realms: impl FnOnce(&str) -> Vec<FakeRealm>) -> (Realmd, W
     (Realmd::start(realms(&addr), keys_tx), sent)
 }
 
-/// An address nothing answers on: a port bound and released.
-pub(crate) fn dead_address() -> String {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().to_string()
-}
-
 /// The app's ends of the IO thread's channels.
 pub(crate) struct Cycles {
     pub(crate) events: Receiver<SessionEvent>,
@@ -597,6 +591,8 @@ pub(crate) struct Cycles {
     pub(crate) realm: ParkSender<RealmRequest>,
     pub(crate) pick: ParkSender<CharRequest>,
     pub(crate) abandon: Arc<AtomicU64>,
+    /// The read thread's ping clock, for `GetNetStats`' connection stamp.
+    pub(crate) clock: Arc<Mutex<PingClock>>,
 }
 
 /// The read thread's cycle loop and the write thread, as [`super::spawn_net`] runs them: the native
@@ -619,13 +615,14 @@ fn spawn_cycles_for(screen_asks_roster: bool) -> Cycles {
     let (park_tx, park_rx) = crossbeam_channel::unbounded::<ParkRequest>();
     let abandon = Arc::new(AtomicU64::new(0));
     let thread_abandon = Arc::clone(&abandon);
+    let clock = Arc::new(Mutex::new(PingClock::default()));
+    let thread_clock = Arc::clone(&clock);
     thread::spawn(move || {
         let parks = Parks {
             login_rx,
             park_rx,
             screen_asks_roster: Arc::new(std::sync::atomic::AtomicBool::new(screen_asks_roster)),
         };
-        let clock = Mutex::new(PingClock::default());
         let mut tails = Default::default();
         loop {
             match run(
@@ -633,7 +630,7 @@ fn spawn_cycles_for(screen_asks_roster: bool) -> Cycles {
                 &writer_tx,
                 &parks,
                 &thread_abandon,
-                &clock,
+                &thread_clock,
                 &mut tails,
             ) {
                 Ok(Cycle::Exit) => return,
@@ -659,6 +656,7 @@ fn spawn_cycles_for(screen_asks_roster: bool) -> Cycles {
         realm: ParkSender::park(park_tx.clone()),
         pick: ParkSender::park(park_tx),
         abandon,
+        clock,
     }
 }
 

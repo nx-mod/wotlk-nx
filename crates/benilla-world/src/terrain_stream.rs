@@ -28,6 +28,7 @@ use benilla_assets::RenderConfig;
 use benilla_assets::{m2_url, wmo_url};
 
 mod collider;
+mod facets;
 mod furnish;
 pub mod merge;
 mod queries;
@@ -35,7 +36,8 @@ mod spawn;
 mod weld;
 pub(crate) mod window;
 
-use collider::{finish_colliders, impassable_wall_data, terrain_collider_data};
+pub(crate) use collider::finish_colliders;
+use collider::{impassable_wall_data, terrain_collider_data};
 use furnish::furnish_tile_cells;
 use merge::{flush_static_merge, StaticMerge};
 use spawn::prop_light::WmoDoodadInst;
@@ -43,22 +45,34 @@ use spawn::spawn_loaded_placements;
 use weld::{flush_hull_welds, HullWelds};
 pub use window::StreamWindow;
 // The WMO prop-light items, for the interior classifier and the app's WMO props.
-pub use spawn::prop_light::{fold_interior_probe, hex_word, interior_light_up, PropLobeLight};
+pub(crate) use spawn::prop_light::INTERIOR_TO_LIGHT;
+pub use spawn::prop_light::{fold_interior_probe, hex_word, interior_light_up};
 // The placed-model assembler and off-thread collider build, shared with WMO gameobject props.
 pub use collider::{build_collider_task, placement_collider_data, PendingCollider};
 pub use spawn::{
     m2_anim_bound, m2_fade, point_light, spawn_model_entities, SpawnMode, SpawnedModel,
 };
 // The position queries and the area authority.
+pub(crate) use facets::TileChunks;
+pub use facets::{
+    answer_hash, chunk_add_order, AreaOrder, DoodadChunkRef, FacetMap, FacetModels, FacetObject,
+    FacetObjects, FacetTile, FacetWmoObject, FacetWmoObjects, WorldFacets,
+};
 use queries::update_current_area;
 pub use queries::{
-    area_id_under, doodad_ground_shade, ground_effect_under, terrain_height_under,
-    terrain_height_under_cached, AreaAuthoritySet, CurrentArea, ShadeResolve,
+    area_id_under, doodad_ground_shade, ground_effect_under, seed_test_area,
+    seed_test_wmo_only_map, terrain_height_under, terrain_height_under_cached, AreaAtPosition,
+    AreaAuthoritySet, AreaSample, CurrentArea, ShadeResolve, WmoGroupAt,
 };
 
 /// Wall-clock per frame for spawning streamed tiles and placements before the rest waits a frame;
 /// uncapped, a cold start spawns the whole ring at once and blocks the main thread for seconds.
 const SPAWN_BUDGET: Duration = Duration::from_millis(4);
+
+/// Wall-clock per frame behind the loading cover (`!ViewFocus::paced`) for spawning tiles,
+/// placements, and attaching finished colliders. Large enough to saturate CPU instead of idling
+/// between 60 Hz VSync intervals while keeping the loading screen responsive (~20 Hz).
+const COVER_SPAWN_BUDGET: Duration = Duration::from_millis(50);
 
 /// The streamer's residency state: the loaded tiles and the entity each spawned as.
 /// The Effects page's two terrain switches, read by the shared light blob's row 19 every frame, so
@@ -120,6 +134,11 @@ impl TerrainStreamer {
         let spawned = self.tiles.values().filter(|t| t.furnished).count();
         (spawned, self.tiles.len())
     }
+
+    /// The map is one global WMO with no terrain (`0xcf08f4`): its WDT's header flags bit 0.
+    pub fn is_wmo_only_map(&self) -> bool {
+        self.global_wmo
+    }
 }
 
 /// One loaded tile and everything it owns.
@@ -148,7 +167,7 @@ struct TileState {
 
 /// Doodad and WMO placements, spawned once and refcounted across the tiles that list them.
 #[derive(Resource, Default)]
-pub(crate) struct Placements {
+pub struct Placements {
     /// By MDDF/MODF uniqueId.
     by_id: HashMap<u32, Placement>,
     /// The material dedup, so submeshes sharing a look share one handle and batch.
@@ -162,6 +181,8 @@ pub(crate) struct Placements {
     /// Bumped wherever a placement or prop gains its [`spawn::Sleeper`]: with
     /// [`Self::spawn_epoch`], the dormant table's inputs. A prop's spawn moves no spawn epoch.
     sleeper_epoch: u64,
+    /// The next WMO placement's place in the map object defs' prepare order (`0x7bf120` tail-links each def at `0x7bf1a5`, `0x7b6110` walks it at `0x7b6135`), stamped at registration.
+    next_placement_order: u32,
 }
 
 impl Placements {
@@ -172,6 +193,17 @@ impl Placements {
             .flat_map(|p| p.entities.iter().copied())
             .collect()
     }
+
+    /// The placement spawn/handoff/release epoch: moves wherever a placement spawns or leaves.
+    pub fn spawn_epoch(&self) -> u64 {
+        self.spawn_epoch
+    }
+}
+
+/// Bump the placement epoch for a headless rig that spawns or despawns a placement entity by
+/// hand, as a streamed spawn or a release does.
+pub fn seed_test_placement_change(placements: &mut Placements) {
+    placements.spawn_epoch = placements.spawn_epoch.wrapping_add(1);
 }
 
 /// A shared placement: its model, transform and spawned entities.
@@ -186,6 +218,11 @@ struct Placement {
     doodad_set: u16,
     /// The MODF name set (WMOs only): the placement's `WMOAreaTable.NameSetID`.
     name_set: u16,
+    /// The MDDF entry's flags (M2 doodads only): flag `0x1` sets the doodad def's flag `0x800`
+    /// (`0x7beda0`/`0x7beda6`), which skips the scene add's distance fade (`0x791d65`/`0x791d6a`).
+    mddf_flags: u16,
+    /// The WMO def's place in the prepare order (`0x7b6110`); zero for an M2 doodad.
+    placement_order: u32,
     /// WMO doodad props, resolved when the root loads and spawned as each M2 arrives.
     doodads: Vec<WmoDoodadInst>,
     /// The building's portal instance, held so later props cull with the group that owns them.
@@ -343,10 +380,11 @@ impl ViewFocus {
         self.body
     }
 
-    /// A body stands in a settled world: the area authority's gate. Through entry, a teleport and
-    /// a world swap the area under the body is a stale tile's, and publishing it would announce,
-    /// play and join the channels of zones the player was never in.
-    pub(crate) fn body_settled(&self) -> bool {
+    /// A body stands in a settled world: the area authority's and the zone step's live query gate.
+    /// Through entry, a teleport and a world swap the area under the body is a stale tile's and
+    /// its covering placements may still be pending, and publishing it would announce, play and
+    /// join the channels of zones the player was never in.
+    pub fn body_settled(&self) -> bool {
         self.body.is_some() && self.paced
     }
 }
@@ -417,14 +455,18 @@ impl Plugin for TerrainPlugin {
             .init_resource::<StaticMerge>()
             .init_resource::<crate::model_forms::ModelForms>()
             .init_resource::<CurrentArea>()
+            .init_resource::<FacetMap>()
+            .init_resource::<facets::FacetFeed>()
             // In `WorldStage::Stream`, between the teleport snap (Input) and the loading cover
             // (Present), so a swap never renders uncovered. `finish_colliders` heads the chain so
-            // the collider queue read downstream is this frame's.
+            // the collider queue read downstream is this frame's; the facet map follows the tiles
+            // the stream left, in the area of interest (`0x780860` at `0x783209`).
             .add_systems(
                 Update,
                 (
                     finish_colliders,
                     stream_terrain,
+                    facets::feed_facet_map,
                     furnish_tile_cells,
                     spawn_loaded_placements,
                     flush_hull_welds,
@@ -436,19 +478,14 @@ impl Plugin for TerrainPlugin {
                     // No world, and no chain, until a character is in one.
                     .run_if(crate::schedule::world_is_live),
             )
-            // `WOW_BLOB_VIS=1`: the blob-visibility dump.
-            .add_systems(
-                Update,
-                merge::log_blob_vis
-                    .run_if(merge::blob_vis_enabled)
-                    .run_if(crate::schedule::world_is_live),
-            )
             // Ungated: the glue screens' character preview requests forms before any world. Before
             // the spawner, so a form finished this frame lands this frame.
             .add_systems(
                 Update,
                 crate::model_forms::furnish_model_forms
                     .in_set(WorldStage::Stream)
+                    // benilla's own stream, no 12340 call: after the exclusive collider take.
+                    .after(finish_colliders)
                     .before(spawn_loaded_placements),
             )
             // Leaving the world releases it; the gate above only stops it being maintained.
@@ -458,13 +495,27 @@ impl Plugin for TerrainPlugin {
                     .run_if(crate::schedule::world_left)
                     // On the frame the world went away: the session publishes its edge before
                     // `Net`, and the release lands before the stream stage.
-                    .after(crate::schedule::WorldStage::Net)
-                    .before(crate::schedule::WorldStage::Stream),
+                    .in_set(crate::schedule::WorldWork::Net),
             )
             // Ungated, so the last world's art drains at character select too.
-            .add_systems(Update, scope_placement_art)
+            .add_systems(
+                Update,
+                // Art streaming, no 12340 counterpart: the art the world's update (`0x7831a0`)
+                // reads.
+                scope_placement_art.in_set(crate::schedule::WorldWork::Update),
+            )
             // Ungated, so the density tracker never misses a boot-time config apply.
-            .add_systems(Update, rescatter_clutter)
+            .add_systems(
+                PostUpdate,
+                // The scene render's head (`0x79a870`): the detail doodads' pools refill
+                // (`0x7b2a80` at `0x79a946`), ahead of the sort-table cull (`0x79a790` at
+                // `0x79aa56`), the sorted models (`0x793450` at `0x79ab2f`) and the time advance
+                // (`0x81c9c0` at `0x79ac08`); the shade sample runs in the world update ahead
+                // (`0x7a06a0` at `0x7a1e44`).
+                rescatter_clutter
+                    .in_set(crate::schedule::WorldWork::Scene)
+                    .before(crate::schedule::SceneModels),
+            )
             .add_systems(
                 Update,
                 // After the interior claim: the reference resolves leaf, indoor and names from one
@@ -582,6 +633,8 @@ fn stream_terrain(
                     unique_id: GLOBAL_WMO_UID,
                     doodad_set: g.doodad_set,
                     name_set: g.name_set,
+                    flags: g.flags,
+                    raw_position: g.position,
                 },
             );
             state.global_wmo = true;
@@ -731,9 +784,14 @@ fn stream_terrain(
         }
     }
 
-    // Spawn loaded tiles within the frame's budget. The material binds the shared light buffer,
-    // so a new tile is lit and fogged on its first frame.
-    let tile_deadline = Instant::now() + SPAWN_BUDGET;
+    // Spawn loaded tiles within the frame's budget (widened behind the loading cover). The
+    // material binds the shared light buffer, so a new tile is lit and fogged on its first frame.
+    let tile_budget = if focus.paced {
+        SPAWN_BUDGET
+    } else {
+        COVER_SPAWN_BUDGET
+    };
+    let tile_deadline = Instant::now() + tile_budget;
     for (&(tx, ty), tile) in state.tiles.iter_mut() {
         if tile.entity.is_some() {
             continue;
@@ -751,7 +809,7 @@ fn stream_terrain(
                 params: Vec4::new(
                     benilla_formats::TERRAIN_LAYER_TILES,
                     f32::from(u8::from(adt.big_alpha)),
-                    0.0,
+                    f32::from(u8::from(adt.has_env_cubes)),
                     0.0,
                 ),
                 light_buf: shared_light.0.clone(),
@@ -806,7 +864,19 @@ fn stream_terrain(
         let mut liquid_ents = Vec::new();
         spawn_liquids(
             &mut commands,
-            adt.chunks.iter().flat_map(|c| c.liquids.iter()),
+            adt.chunks.iter().flat_map(|c| {
+                let (mut lo_x, mut lo_y) = (f32::MAX, f32::MAX);
+                let (mut hi_x, mut hi_y) = (f32::MIN, f32::MIN);
+                for p in &c.positions {
+                    lo_x = lo_x.min(p[0]);
+                    lo_y = lo_y.min(p[1]);
+                    hi_x = hi_x.max(p[0]);
+                    hi_y = hi_y.max(p[1]);
+                }
+                let square = [lo_x, lo_y, hi_x, hi_y];
+                let chunk = (tx as u32 * 16 + c.index_x, ty as u32 * 16 + c.index_y);
+                c.liquids.iter().map(move |lq| (lq, square, chunk))
+            }),
             liquid_assets.as_deref(),
             &mut meshes,
             &mut liquid_ents,
@@ -975,6 +1045,8 @@ fn register_doodad<'a>(
             spawned: false,
             doodad_set: 0, // M2 doodads carry no doodad set
             name_set: 0,
+            mddf_flags: d.flags,
+            placement_order: 0,
             doodads: Vec::new(),
             portal_instance: None,
             refs: 1,
@@ -993,6 +1065,8 @@ fn register_wmo(placements: &mut Placements, asset_server: &AssetServer, w: &Wmo
         return;
     }
     let handle: Handle<WmoModel> = asset_server.load(wmo_url(&w.model));
+    let placement_order = placements.next_placement_order;
+    placements.next_placement_order += 1;
     placements.by_id.insert(
         w.unique_id,
         Placement {
@@ -1006,6 +1080,8 @@ fn register_wmo(placements: &mut Placements, asset_server: &AssetServer, w: &Wmo
             spawned: false,
             doodad_set: w.doodad_set,
             name_set: w.name_set,
+            mddf_flags: 0, // not an MDDF doodad
+            placement_order,
             doodads: Vec::new(),
             portal_instance: None,
             refs: 1,
@@ -1449,6 +1525,8 @@ mod straddler_tests {
             spawned: true,
             doodad_set: 0,
             name_set: 0,
+            mddf_flags: 0,
+            placement_order: 0,
             doodads: Vec::new(),
             portal_instance: None,
             refs: 1,
@@ -1483,7 +1561,7 @@ mod straddler_tests {
         let slots: Vec<u16> = (0..n)
             .map(|i| {
                 probes
-                    .alloc([Vec4::splat(i as f32 + 1.0); 7])
+                    .alloc([Vec4::splat(i as f32 + 1.0); crate::lighting::PROBE_ROWS])
                     .expect("room in the table")
             })
             .collect();

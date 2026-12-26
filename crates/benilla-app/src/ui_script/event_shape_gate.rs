@@ -18,6 +18,21 @@ struct Row {
     resolved: bool,
 }
 
+/// Computed-id producers the table does not attribute, each a shape the reference's own code
+/// pushes: (event, its extra alternative, the site). Each only adds an alternative to a gated row.
+const COMPUTED_SHAPES: &[(&str, &str, &str)] = &[
+    (
+        "UPDATE_FACTION",
+        "s",
+        "the watched faction's mirror watch (0x6e56e0 registers 0x6cddd0 for event 0x16a), which pushes \"player\" (0x6cdde1)",
+    ),
+    (
+        "UPDATE_EXHAUSTION",
+        "s",
+        "the rested pool's mirror watch (0x6e54fb registers 0x6cddd0), which pushes \"player\" (0x6cdde1)",
+    ),
+];
+
 fn table() -> BTreeMap<String, Row> {
     let tsv = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -51,6 +66,12 @@ fn table() -> BTreeMap<String, Row> {
                     .collect()
             })
             .collect();
+        let mut shapes: Vec<Vec<char>> = shapes;
+        for (name, extra, _) in COMPUTED_SHAPES {
+            if *name == f[0] {
+                shapes.push(extra.chars().collect());
+            }
+        }
         out.insert(
             f[0].to_string(),
             Row {
@@ -156,9 +177,13 @@ fn fire_sites() -> Vec<(String, Vec<char>, String)> {
             for call in [
                 concat!("fire_event", "("),
                 concat!("fire_event_into", "("),
-                concat!("pending_events.push", "(("),
+                concat!(".raise", "("),
                 // An event a packet handler fires after its changes apply.
                 concat!(".fire", "("),
+                // A unique signal, which fires with no arguments at the frame's flush.
+                concat!(".unique_signal", "("),
+                // A verb's unique signal, queued through the model.
+                concat!("live::unique_signal", "("),
             ] {
                 let mut from = 0;
                 while let Some(i) = text[from..].find(call) {
@@ -166,11 +191,19 @@ fn fire_sites() -> Vec<(String, Vec<char>, String)> {
                     from = at;
                     let rest = text[at..].trim_start();
                     let rest = rest.strip_prefix("lua,").map_or(rest, str::trim_start);
+                    let rest = ["&mut model,", "model,"]
+                        .iter()
+                        .find_map(|p| rest.strip_prefix(p))
+                        .map_or(rest, str::trim_start);
                     let Some(body) = rest.strip_prefix('"') else {
                         continue;
                     };
                     let Some(end) = body.find('"') else { continue };
                     let (name, after) = (&body[..end], &body[end + 1..]);
+                    if call.contains("unique_signal") && after.trim_start().starts_with(')') {
+                        out.push((name.to_string(), Vec::new(), p.display().to_string()));
+                        continue;
+                    }
                     let Some(args) = after.trim_start().strip_prefix(',') else {
                         continue;
                     };
@@ -199,6 +232,51 @@ fn fire_sites() -> Vec<(String, Vec<char>, String)> {
                         continue;
                     };
                     out.push((name.to_string(), kinds, p.display().to_string()));
+                }
+            }
+            // A per-token unit signal (`0x60bf10`): the guid, then the literal name; the token
+            // goes first among the arguments the listener sees.
+            for call in [concat!(".unit_signal", "(")] {
+                let mut from = 0;
+                while let Some(i) = text[from..].find(call) {
+                    let at = from + i + call.len();
+                    from = at;
+                    let Some(comma) = text[at..].find(',') else {
+                        continue;
+                    };
+                    let rest = text[at + comma + 1..].trim_start();
+                    let Some(body) = rest.strip_prefix('"') else {
+                        continue;
+                    };
+                    let Some(end) = body.find('"') else { continue };
+                    let (name, after) = (&body[..end], &body[end + 1..]);
+                    let Some(args) = after.trim_start().strip_prefix(',') else {
+                        continue;
+                    };
+                    let args = args.trim_start();
+                    let mut kinds = vec!['s'];
+                    if let Some(v) = args.strip_prefix("vec![") {
+                        let close = v.find(']').unwrap_or(v.len());
+                        kinds.extend(elements(&v[..close]).iter().map(|e| kind_of(e)));
+                    } else if !args.starts_with("Vec::new()") {
+                        continue;
+                    }
+                    out.push((name.to_string(), kinds, p.display().to_string()));
+                }
+            }
+            // The unit script watch's event table (`0x614190`): each slot's event goes to the
+            // unit's tokens with the token alone (`0x60c240` -> `0x60bf10`).
+            let watch_table = concat!("fn unit_watch", "_event(");
+            if let Some(i) = text.find(watch_table) {
+                let body = &text[i..];
+                let body = &body[..body.find("\n}").unwrap_or(body.len())];
+                for line in body.lines() {
+                    let Some(q) = line.find("\"UNIT_") else {
+                        continue;
+                    };
+                    let lit = &line[q + 1..];
+                    let Some(end) = lit.find('"') else { continue };
+                    out.push((lit[..end].to_string(), vec!['s'], p.display().to_string()));
                 }
             }
         }
@@ -271,12 +349,7 @@ fn every_event_we_fire_carries_the_reference_s_arguments() {
 fn every_unit_field_bridge_event_has_a_producer() {
     /// Bridge events nothing here produces, each with its reason; an entry that gains a producer,
     /// or that is no bridge event, fails the gate.
-    const UNPRODUCED: &[(&str, &str)] = &[(
-        "UNIT_TARGET",
-        "`UNIT_FIELD_TARGET`, the unit's target. The unit snapshot the feed diffs (`UnitState`) does not \
-         carry a unit's target, so nothing sees it change; the target-of-target frame refreshes \
-         on its own update",
-    )];
+    const UNPRODUCED: &[(&str, &str)] = &[];
 
     let table = table();
     let bridge: Vec<&String> = table

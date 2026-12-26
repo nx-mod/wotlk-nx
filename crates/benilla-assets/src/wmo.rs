@@ -7,17 +7,19 @@ use crate::column_grid::ColumnGrid;
 use std::sync::Arc;
 
 use benilla_formats::{
-    accumulate_wmo_group_camera_collision, accumulate_wmo_group_camera_only_collision,
-    accumulate_wmo_group_collision, accumulate_wmo_group_pick_collision, parse_wmo_lights,
-    parse_wmo_root, wmo_group_doodad_refs, wmo_group_footprint_tris, wmo_group_has_liquid_grid,
-    wmo_group_header, wmo_group_light_refs, wmo_group_liquid_mesh, wmo_group_submeshes,
-    CollisionMesh, FootprintTris, LiquidMesh, WmoDoodad, WmoDoodadSet, WmoFog, WmoGroupInfo,
-    WmoLight, WmoLiquidRule, WmoPortalInfo, WmoPortalRef,
+    accumulate_wmo_group_camera_collision, accumulate_wmo_group_collision,
+    accumulate_wmo_group_detail_faces, accumulate_wmo_group_link_faces,
+    accumulate_wmo_group_pick_collision, parse_wmo_root, wmo_group_antiportal_segments,
+    wmo_group_doodad_refs, wmo_group_footprint_tris, wmo_group_has_liquid_grid, wmo_group_header,
+    wmo_group_liquid_mesh, wmo_group_submeshes, Chain, CollisionMesh, FootprintTris, LiquidMesh,
+    RenderSubmesh, WmoDoodad, WmoDoodadSet, WmoFog, WmoGroupInfo, WmoLiquidRule, WmoPortalInfo,
+    WmoPortalRef, WmoRoot,
 };
 use bevy::asset::io::Reader;
 use bevy::asset::{Asset, AssetLoader, LoadContext};
 use bevy::prelude::*;
 use bevy::reflect::TypePath;
+use bevy::tasks::AsyncComputeTaskPool;
 
 use crate::model::ModelSubmesh;
 
@@ -45,8 +47,15 @@ pub struct WmoGroupNav {
 pub struct WmoModel {
     /// The `WMOAreaTable.WMOID` key (root `MOHD.wmoID`).
     pub wmo_id: u32,
+    /// The WMO file path's zero-seed string hash (`0x7b0ccd` -> `0x76f340`): the map object's
+    /// hash the zone step keys on (`0x7a1958`-`0x7a195e`, `0xadf328`).
+    pub hash: u32,
     /// The root `MOHD` bounding box `(min, max)` in model space: the whole-WMO minimap's grid.
     pub root_bbox: Option<([f32; 3], [f32; 3])>,
+    /// The root's `MCVP` convex volume in model space, `[nx, ny, nz, d]` with outside at
+    /// `n·p + d > 0`: a transport's hull, inside which a passenger who leaves the deck stays aboard
+    /// ([`benilla_formats::wmo_root_convex_volume`]). Empty for most roots.
+    pub convex_volume: Vec<[f32; 4]>,
     pub submeshes: Vec<ModelSubmesh>,
     /// The group of each entry in [`Self::submeshes`], so the portal cull can hide a whole group.
     pub submesh_group: Vec<u16>,
@@ -56,18 +65,26 @@ pub struct WmoModel {
     pub portal_refs: Vec<WmoPortalRef>,
     /// Per-group cull data, indexed by absolute group index.
     pub group_nav: Vec<WmoGroupNav>,
+    /// Per-group antiportal occluder segments (MOGP group named `antiportal`, `0x007d81c0`), model
+    /// space WoW axes: each triangle's edge between the two vertices above its mean height.
+    pub group_occluder_segments: Vec<Vec<([f32; 3], [f32; 3])>>,
+    /// Per-group loaded bit (`group+0x198 & 1`, stored at `0x7d8411` at create): true for a group
+    /// whose file parsed, false for a skipped one.
+    pub group_loaded: Vec<bool>,
     /// The root's MFOG records; record 0 is the building default.
     pub fogs: Vec<WmoFog>,
     /// The root's MOSB skybox model, drawn while the camera is in a group flagged `0x40000`.
     pub skybox: Option<String>,
     /// Per-group walking-collision faces (non-DETAIL, no orientation filter): the reference's
-    /// walking BSP set (mask `0x84`) that the current-group down-ray casts on.
+    /// walking BSP set (mask `0x84`); the current-group down-ray casts on it and
+    /// [`Self::group_detail_tris`].
     pub group_collision_tris: Vec<Vec<[[f32; 3]; 3]>>,
-    /// Per-group camera-only faces (DETAIL `0x04` set, NOCAMCOLLIDE `0x02` clear). Deviation: the
-    /// down-ray tries them when the walking and portal legs miss and no terrain lies below the eye,
-    /// because the reference reads outside there and blanks the building around a camera sealed in
-    /// an all-DETAIL pocket.
-    pub group_camera_only_tris: Vec<Vec<[[f32; 3]; 3]>>,
+    /// Per-group DETAIL faces (`0x04`), whatever their other bits: with
+    /// [`Self::group_collision_tris`], every face of the group, the set the current-group down-ray
+    /// casts on (the viewer's room search tests every face, `0x7d59b0`).
+    pub group_detail_tris: Vec<Vec<[[f32; 3]; 3]>>,
+    /// Per-group [`ColumnGrid`] over [`Self::group_detail_tris`]; `None` when too few to index.
+    pub group_detail_grids: Vec<Option<ColumnGrid>>,
     /// Per-group AABB of [`Self::group_collision_tris`], from the faces rather than MOGI: an
     /// authored MOGI box can sit above its own floor (Northshire Abbey group 3, by 1.5 yd).
     pub group_collision_bounds: Vec<Option<([f32; 3], [f32; 3])>>,
@@ -79,6 +96,8 @@ pub struct WmoModel {
     pub collision: Option<CollisionMesh>,
     /// Camera and line-of-sight collision: DETAIL kept, NOCAMCOLLIDE dropped.
     pub collision_camera: Option<CollisionMesh>,
+    /// The faces an object's room link casts on ([`WmoLinkFaces`]), wider than the walking set.
+    pub link_faces: WmoLinkFaces,
     /// The mouse pick's occluder faces: every face but MOPY `0x88` and blended materials, DETAIL
     /// kept, the set the world trace's ignore mask `0x188` leaves.
     pub collision_pick: Option<CollisionMesh>,
@@ -89,35 +108,37 @@ pub struct WmoModel {
     pub doodads: Vec<WmoDoodad>,
     /// The MODS ranges into [`Self::doodads`]: set 0 always, plus the one a placement picks.
     pub doodad_sets: Vec<WmoDoodadSet>,
-    /// The root's MOLT fixture lights in WMO model space, spawned as point lights.
-    pub lights: Vec<WmoLight>,
     /// Per-group MOGI interior flag and box, in WMO model space.
     pub group_bounds: Vec<WmoGroupInfo>,
     /// Per-MODD lighting base, parallel to [`Self::doodads`]. A MODD doodad never takes the
     /// footprint down-ray: its create never sets the doodad's matrix.
     pub doodad_base: Vec<DoodadBase>,
-    /// Per-MODD first referencing group, whose MOLR set the interior lane folds; the
-    /// interior/exterior class reads [`Self::doodad_groups`].
+    /// Per-MODD first referencing group; the interior/exterior class reads
+    /// [`Self::doodad_groups`].
     pub doodad_owner: Vec<Option<u16>>,
     /// Per-MODD every group whose MODR names it: the portal-cull key, as the reference admits a
     /// group's props each frame its portal walk visits it.
     pub doodad_groups: Vec<Arc<[u16]>>,
+    /// Per-MODD, per [`Self::doodad_groups`] entry, its modular index in that group's MODR list
+    /// (`0x7bf740` walks a group's MODR list in order), the exterior-group cull's tie key.
+    pub doodad_modr: Vec<Arc<[u16]>>,
     /// Per-group footprint faces (render faces, MOCV, MOPY flags); `None` for exterior groups and
     /// groups without MOCV. A GameObject M2 down-rays them for its MOCV lighting.
     pub group_footprints: Vec<Option<FootprintTris>>,
-    /// Root MOMT `ground_type` per material: the `TerrainType.dbc` id of a face's MOPY material.
-    pub material_ground_type: Vec<u32>,
     /// Root MOMT `diffColor` per material, RGB 0..1: an interior MLIQ pool's colour, by material.
     pub material_diff_color: Vec<[f32; 3]>,
     /// Per-group AABB of the faces [`Self::group_footprints`] uses: the footprint broad phase.
     pub group_footprint_bounds: Vec<Option<([f32; 3], [f32; 3])>>,
     /// Per-group [`ColumnGrid`] over [`Self::group_footprints`]; `None` when not indexed.
     pub group_footprint_grids: Vec<Option<ColumnGrid>>,
-    /// Per-group MOLR refs into [`Self::lights`]: a MODD prop folds its owning group's list, a
-    /// GameObject its footprint-hit group's.
-    pub group_light_refs: Vec<Vec<u16>>,
     /// Per-group MLIQ liquid surface in WMO model space; `None` for a group without one.
     pub group_liquids: Vec<Option<LiquidMesh>>,
+    /// Per-group MODR refs into [`Self::doodads`], in file order: the doodads the map links into
+    /// each placed group (`0x7bf740`).
+    pub group_doodad_refs: Vec<Vec<u16>>,
+    /// The root and its groups as the map's facet query reads them (`0x7a55e0`); `None` only in a
+    /// test scaffold.
+    pub movement: Option<Arc<benilla_movement::wmo::Model>>,
 }
 
 /// One MODD doodad's lighting base. The reference fills an interior doodad's words at create from
@@ -126,7 +147,7 @@ pub struct WmoModel {
 pub enum DoodadBase {
     /// The sky-lit lane of an exterior-group doodad.
     Exterior,
-    /// An interior-group doodad: the MODD-colour base and the owning group's light refs.
+    /// An interior-group doodad: the MODD-colour base.
     Interior(InteriorPropBase),
 }
 
@@ -138,9 +159,6 @@ pub struct InteriorPropBase {
     /// The diffuse word, [`floor112`] of the MODD colour, lit along the fixed axis
     /// (−0.30822, −0.30822, −0.9), never the sun.
     pub diffuse: [f32; 3],
-    /// The owning group's MOLR refs into [`WmoModel::lights`], the only point lights it folds
-    /// (range-gated by attenStart and attenEnd); empty means none, its own flame included.
-    pub light_refs: Vec<u16>,
 }
 
 /// Per-group AABBs of the vertices the footprint faces index, not of every position; shared with
@@ -192,6 +210,61 @@ pub fn footprint_tri_grids(footprints: &[Option<FootprintTris>]) -> Vec<Option<C
         .collect()
 }
 
+/// The faces the object-link segment query (`0x7c6600`) hits, per group: every face past MOPY
+/// `0x82` that is `RENDER`, `COLLISION` or `DETAIL`. Unlike the walking set, a render-only detail face
+/// (the coals a Utgarde forge fire sits on) takes a link. The query keeps its nearest interior hit
+/// (`RENDER` or `COLLISION`) and falls back to its nearest ground hit only without one (`0x7c2700`),
+/// so the two classes are kept apart.
+#[derive(Clone, Default)]
+pub struct WmoLinkFaces {
+    /// `RENDER` or `COLLISION` faces, per group, WMO-local.
+    pub interior: Vec<Vec<[[f32; 3]; 3]>>,
+    /// `DETAIL` faces with neither, per group.
+    pub ground: Vec<Vec<[[f32; 3]; 3]>>,
+    /// Per-group face bounds of [`Self::interior`] and [`Self::ground`].
+    pub interior_bounds: Vec<Option<([f32; 3], [f32; 3])>>,
+    pub ground_bounds: Vec<Option<([f32; 3], [f32; 3])>>,
+    /// Per-group column indexes of the two sets.
+    pub interior_grids: Vec<Option<ColumnGrid>>,
+    pub ground_grids: Vec<Option<ColumnGrid>>,
+    /// The union of every link face's bounds: the whole-building broad phase.
+    pub bounds: Option<([f32; 3], [f32; 3])>,
+}
+
+impl WmoLinkFaces {
+    /// One group file's two link classes, interior then ground-only, WMO-local.
+    #[allow(clippy::type_complexity)]
+    pub fn group_faces(group_bytes: &[u8]) -> (Vec<[[f32; 3]; 3]>, Vec<[[f32; 3]; 3]>) {
+        let (mut ipos, mut iidx, mut gpos, mut gidx) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        accumulate_wmo_group_link_faces(
+            group_bytes,
+            (&mut ipos, &mut iidx),
+            (&mut gpos, &mut gidx),
+        );
+        (
+            indexed_tris(&ipos, &iidx).collect(),
+            indexed_tris(&gpos, &gidx).collect(),
+        )
+    }
+
+    /// Index the two per-group sets.
+    pub fn new(interior: Vec<Vec<[[f32; 3]; 3]>>, ground: Vec<Vec<[[f32; 3]; 3]>>) -> Self {
+        let (interior_bounds, interior_union) = collision_tri_bounds(&interior);
+        let (ground_bounds, ground_union) = collision_tri_bounds(&ground);
+        let bounds = union_bounds(interior_union, ground_union);
+        Self {
+            interior_grids: collision_tri_grids(&interior),
+            ground_grids: collision_tri_grids(&ground),
+            interior,
+            ground,
+            interior_bounds,
+            ground_bounds,
+            bounds,
+        }
+    }
+}
+
 /// Per-group column indexes over a per-group triangle set.
 pub fn collision_tri_grids(tris: &[Vec<[[f32; 3]; 3]>]) -> Vec<Option<ColumnGrid>> {
     tris.iter()
@@ -211,6 +284,35 @@ pub fn collision_tri_grids(tris: &[Vec<[[f32; 3]; 3]>]) -> Vec<Option<ColumnGrid
             })
         })
         .collect()
+}
+
+/// The box holding both boxes; either alone when the other is absent.
+#[allow(clippy::type_complexity)]
+pub fn union_bounds(
+    a: Option<([f32; 3], [f32; 3])>,
+    b: Option<([f32; 3], [f32; 3])>,
+) -> Option<([f32; 3], [f32; 3])> {
+    match (a, b) {
+        (Some((amin, amax)), Some((bmin, bmax))) => Some((
+            std::array::from_fn(|i| amin[i].min(bmin[i])),
+            std::array::from_fn(|i| amax[i].max(bmax[i])),
+        )),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The triangles an indexed list names; a short or out-of-range triple is skipped.
+fn indexed_tris<'a>(
+    pos: &'a [[f32; 3]],
+    idx: &'a [u32],
+) -> impl Iterator<Item = [[f32; 3]; 3]> + 'a {
+    idx.as_chunks::<3>().0.iter().filter_map(|t| {
+        Some([
+            *pos.get(t[0] as usize)?,
+            *pos.get(t[1] as usize)?,
+            *pos.get(t[2] as usize)?,
+        ])
+    })
 }
 
 /// Per-group AABBs of a per-group triangle set, and their union; shared with the down-ray tests.
@@ -237,19 +339,7 @@ pub fn collision_tri_bounds(
             bounds
         })
         .collect();
-    let union = per_group.iter().flatten().fold(
-        None::<([f32; 3], [f32; 3])>,
-        |acc, (gmin, gmax)| match acc {
-            None => Some((*gmin, *gmax)),
-            Some((mut min, mut max)) => {
-                for a in 0..3 {
-                    min[a] = min[a].min(gmin[a]);
-                    max[a] = max[a].max(gmax[a]);
-                }
-                Some((min, max))
-            }
-        },
-    );
+    let union = per_group.iter().copied().fold(None, union_bounds);
     (per_group, union)
 }
 
@@ -286,7 +376,7 @@ pub fn floor168(c: [u8; 3]) -> [f32; 3] {
     floor_raise(c, 168)
 }
 
-/// MODD index to its first referencing group, whose MOLR set the interior lane uses. The reference
+/// MODD index to its first referencing group. The reference
 /// creates a group's props once, when the group enters the streaming window (MODR at `+0xe8`, count
 /// `+0x144`), and never one no group names.
 fn modr_owners(doodad_count: usize, group_doodad_refs: &[Vec<u16>]) -> Vec<Option<u16>> {
@@ -318,6 +408,34 @@ fn modr_refs(doodad_count: usize, group_doodad_refs: &[Vec<u16>]) -> Vec<Arc<[u1
     refs.into_iter().map(Arc::from).collect()
 }
 
+/// Per-MODD, per referencing group, its first index in that group's MODR list: the reference's
+/// doodad link order (`0x7bf740` walks each group's MODR list in file order).
+fn modr_indices(
+    doodad_count: usize,
+    groups: &[Arc<[u16]>],
+    group_doodad_refs: &[Vec<u16>],
+) -> Vec<Arc<[u16]>> {
+    (0..doodad_count)
+        .map(|di| {
+            groups
+                .get(di)
+                .map(|gs| {
+                    gs.iter()
+                        .map(|&g| {
+                            group_doodad_refs
+                                .get(g as usize)
+                                .and_then(|refs| refs.iter().position(|&r| usize::from(r) == di))
+                                .and_then(|p| u16::try_from(p).ok())
+                                .unwrap_or(u16::MAX)
+                        })
+                        .collect::<Vec<_>>()
+                        .into()
+                })
+                .unwrap_or_else(|| Arc::from(Vec::new()))
+        })
+        .collect()
+}
+
 /// Every MODD doodad's lighting base, from MODR ownership, never a spatial test; an unnamed MODD is
 /// Exterior. Exterior wins: the reference keeps one def per (MODD, placement), and its classify
 /// never re-marks an exterior def interior while an exterior group clears the interior bit, so any
@@ -327,7 +445,6 @@ fn resolve_doodad_bases(
     groups: &[WmoGroupInfo],
     owner: &[Option<u16>],
     refs: &[Arc<[u16]>],
-    group_light_refs: &[Vec<u16>],
 ) -> Vec<DoodadBase> {
     let interior_group = |gi: &u16| -> bool {
         groups
@@ -338,9 +455,9 @@ fn resolve_doodad_bases(
         .iter()
         .enumerate()
         .map(|(di, d)| {
-            let Some(gi) = owner.get(di).copied().flatten() else {
+            if owner.get(di).copied().flatten().is_none() {
                 return DoodadBase::Exterior;
-            };
+            }
             // Exterior is absorbing across the whole referrer set.
             let all_interior = refs
                 .get(di)
@@ -352,10 +469,6 @@ fn resolve_doodad_bases(
             DoodadBase::Interior(InteriorPropBase {
                 ambient: cap96(rgb),
                 diffuse: floor112(rgb),
-                light_refs: group_light_refs
-                    .get(gi as usize)
-                    .cloned()
-                    .unwrap_or_default(),
             })
         })
         .collect()
@@ -363,7 +476,137 @@ fn resolve_doodad_bases(
 
 /// Loads a WMO root and its group files into a [`WmoModel`].
 #[derive(Default, TypePath)]
-pub struct WmoModelLoader;
+pub struct WmoModelLoader {
+    /// Shared MPQ chain for parallel multi-group reads across [`AsyncComputeTaskPool`]; `None`
+    /// falls back to sequential [`LoadContext::read_asset_bytes`].
+    chain: Option<Arc<Chain>>,
+}
+
+impl WmoModelLoader {
+    /// Loader backed by `chain` so multi-group WMOs read and parse their groups in parallel.
+    pub fn with_chain(chain: Option<Arc<Chain>>) -> Self {
+        Self { chain }
+    }
+}
+
+/// One WMO group's parsed geometry, collision, portal-nav, and metadata, built independently per
+/// group so multi-group WMOs can fan out across [`AsyncComputeTaskPool`] and merge in group order.
+struct ParsedWmoGroup {
+    nav: Option<(u32, u16, u16, u32, [u8; 4], u32)>,
+    gpos: Vec<[f32; 3]>,
+    gidx: Vec<u32>,
+    collision_tris: Vec<[[f32; 3]; 3]>,
+    cam_pos: Vec<[f32; 3]>,
+    cam_idx: Vec<u32>,
+    pick_pos: Vec<[f32; 3]>,
+    pick_idx: Vec<u32>,
+    blend_pos: Vec<[f32; 3]>,
+    blend_idx: Vec<u32>,
+    link_interior: Vec<[[f32; 3]; 3]>,
+    link_ground: Vec<[[f32; 3]; 3]>,
+    detail_tris: Vec<[[f32; 3]; 3]>,
+    subs: Vec<RenderSubmesh>,
+    doodad_refs: Vec<u16>,
+    footprints: Option<FootprintTris>,
+    liquid: Option<LiquidMesh>,
+    movement: Option<Arc<benilla_movement::wmo::Group>>,
+    occluder_segments: Vec<([f32; 3], [f32; 3])>,
+}
+
+fn parse_wmo_group(
+    gbytes: &[u8],
+    root: &WmoRoot,
+    material_blended: &[bool],
+    liquid_rule: WmoLiquidRule,
+) -> Result<ParsedWmoGroup, std::io::Error> {
+    let to_io = |e: anyhow::Error| std::io::Error::other(format!("{e:#}"));
+    let nav = wmo_group_header(gbytes).map(|h| {
+        (
+            h.flags,
+            h.portal_ref_start,
+            h.portal_ref_count,
+            h.area_table_id,
+            h.fog_indices,
+            liquid_rule.flood(h.group_liquid, h.flags, wmo_group_has_liquid_grid(gbytes)),
+        )
+    });
+    let mut gpos: Vec<[f32; 3]> = Vec::new();
+    let mut gidx: Vec<u32> = Vec::new();
+    accumulate_wmo_group_collision(gbytes, &mut gpos, &mut gidx);
+    let mut collision_tris = Vec::with_capacity(gidx.len() / 3);
+    for t in gidx.as_chunks::<3>().0 {
+        if let (Some(&a), Some(&b), Some(&c)) = (
+            gpos.get(t[0] as usize),
+            gpos.get(t[1] as usize),
+            gpos.get(t[2] as usize),
+        ) {
+            collision_tris.push([a, b, c]);
+        }
+    }
+    let mut cam_pos = Vec::new();
+    let mut cam_idx = Vec::new();
+    accumulate_wmo_group_camera_collision(gbytes, &mut cam_pos, &mut cam_idx);
+    let mut pick_pos = Vec::new();
+    let mut pick_idx = Vec::new();
+    let mut blend_pos = Vec::new();
+    let mut blend_idx = Vec::new();
+    accumulate_wmo_group_pick_collision(
+        gbytes,
+        material_blended,
+        (&mut pick_pos, &mut pick_idx),
+        (&mut blend_pos, &mut blend_idx),
+    );
+    let (link_interior, link_ground) = WmoLinkFaces::group_faces(gbytes);
+    let (mut dpos, mut didx): (Vec<[f32; 3]>, Vec<u32>) = (Vec::new(), Vec::new());
+    accumulate_wmo_group_detail_faces(gbytes, &mut dpos, &mut didx);
+    let mut detail_tris = Vec::with_capacity(didx.len() / 3);
+    for t in didx.as_chunks::<3>().0 {
+        if let (Some(&a), Some(&b), Some(&c)) = (
+            dpos.get(t[0] as usize),
+            dpos.get(t[1] as usize),
+            dpos.get(t[2] as usize),
+        ) {
+            detail_tris.push([a, b, c]);
+        }
+    }
+    let subs = wmo_group_submeshes(gbytes, root).map_err(to_io)?;
+    let doodad_refs = wmo_group_doodad_refs(gbytes);
+    let footprints = wmo_group_footprint_tris(gbytes, root);
+    let liquid = wmo_group_liquid_mesh(gbytes, liquid_rule);
+    let movement = crate::movement::wmo_group(gbytes, u32::from(root.flags())).map(Arc::new);
+    Ok(ParsedWmoGroup {
+        nav,
+        gpos,
+        gidx,
+        collision_tris,
+        cam_pos,
+        cam_idx,
+        pick_pos,
+        pick_idx,
+        blend_pos,
+        blend_idx,
+        link_interior,
+        link_ground,
+        detail_tris,
+        subs,
+        doodad_refs,
+        footprints,
+        liquid,
+        movement,
+        occluder_segments: group_occluders(gbytes, root),
+    })
+}
+
+/// A group's occluder segments when its MOGP header names it `antiportal` (`0x7d8448`), else none.
+fn group_occluders(gbytes: &[u8], root: &benilla_formats::WmoRoot) -> Vec<([f32; 3], [f32; 3])> {
+    let is_antiportal =
+        wmo_group_header(gbytes).and_then(|h| root.group_name(h.name_offset)) == Some("antiportal");
+    if is_antiportal {
+        wmo_group_antiportal_segments(gbytes)
+    } else {
+        Vec::new()
+    }
+}
 
 impl AssetLoader for WmoModelLoader {
     type Asset = WmoModel;
@@ -389,11 +632,50 @@ impl AssetLoader for WmoModelLoader {
             .unwrap_or(&root_path)
             .to_string();
 
+        let group_count = root.group_count() as usize;
+        let material_blended = root.material_blended();
+
+        // Multi-group WMOs (cities, dungeons) fan out group reads + parses across the async
+        // compute pool (leaving `ComputeTaskPool` free for main-thread ECS schedules) when the
+        // shared MPQ chain is wired, then merge in strict `0..group_count` order below.
+        let parsed_groups: Vec<Result<Option<ParsedWmoGroup>, std::io::Error>> =
+            match (self.chain.as_ref(), AsyncComputeTaskPool::try_get()) {
+                (Some(chain), Some(pool)) if group_count >= 4 => pool.scope(|s| {
+                    for gi in 0..group_count {
+                        let root = &root;
+                        let material_blended = &material_blended;
+                        let stem = &stem;
+                        s.spawn(async move {
+                            let internal = format!("{stem}_{gi:03}.wmo");
+                            let Ok(gbytes) = chain.read(&internal) else {
+                                return Ok(None); // a missing or unreadable group is skipped
+                            };
+                            parse_wmo_group(&gbytes, root, material_blended, liquid_rule).map(Some)
+                        });
+                    }
+                }),
+                _ => {
+                    let mut out = Vec::with_capacity(group_count);
+                    for gi in 0..group_count {
+                        let group_url = format!("mpq://{stem}_{gi:03}.wmo");
+                        let Ok(gbytes) = ctx.read_asset_bytes(group_url).await else {
+                            out.push(Ok(None));
+                            continue;
+                        };
+                        out.push(
+                            parse_wmo_group(&gbytes, &root, &material_blended, liquid_rule)
+                                .map(Some),
+                        );
+                    }
+                    out
+                }
+            };
+
         let mut submeshes = Vec::new();
         let mut submesh_group: Vec<u16> = Vec::new();
         // Pre-sized to the group count so MOPR group indices line up when a group file is skipped;
         // boxes from the root MOGI, the rest from each MOGP header.
-        let mut group_nav: Vec<WmoGroupNav> = (0..root.group_count() as usize)
+        let mut group_nav: Vec<WmoGroupNav> = (0..group_count)
             .map(|gi| {
                 let (bbox_min, bbox_max) = root
                     .group_infos()
@@ -413,10 +695,10 @@ impl AssetLoader for WmoModelLoader {
                 }
             })
             .collect();
-        let mut group_collision_tris: Vec<Vec<[[f32; 3]; 3]>> =
-            vec![Vec::new(); root.group_count() as usize];
-        let mut group_camera_only_tris: Vec<Vec<[[f32; 3]; 3]>> =
-            vec![Vec::new(); root.group_count() as usize];
+        let mut group_collision_tris: Vec<Vec<[[f32; 3]; 3]>> = vec![Vec::new(); group_count];
+        let mut group_detail_tris: Vec<Vec<[[f32; 3]; 3]>> = vec![Vec::new(); group_count];
+        let mut link_interior: Vec<Vec<[[f32; 3]; 3]>> = vec![Vec::new(); group_count];
+        let mut link_ground: Vec<Vec<[[f32; 3]; 3]>> = vec![Vec::new(); group_count];
         let mut col_pos: Vec<[f32; 3]> = Vec::new();
         let mut col_idx: Vec<u32> = Vec::new();
         let mut cam_pos: Vec<[f32; 3]> = Vec::new();
@@ -425,93 +707,75 @@ impl AssetLoader for WmoModelLoader {
         let mut pick_idx: Vec<u32> = Vec::new();
         let mut blend_pos: Vec<[f32; 3]> = Vec::new();
         let mut blend_idx: Vec<u32> = Vec::new();
-        let material_blended = root.material_blended();
-        let mut group_doodad_refs: Vec<Vec<u16>> = vec![Vec::new(); root.group_count() as usize];
-        let mut group_light_refs: Vec<Vec<u16>> = vec![Vec::new(); root.group_count() as usize];
-        let mut group_liquids: Vec<Option<LiquidMesh>> =
-            (0..root.group_count()).map(|_| None).collect();
+        let mut group_doodad_refs: Vec<Vec<u16>> = vec![Vec::new(); group_count];
+        let mut group_occluder_segments: Vec<Vec<([f32; 3], [f32; 3])>> =
+            vec![Vec::new(); group_count];
+        let mut group_loaded: Vec<bool> = vec![false; group_count];
+        let mut group_liquids: Vec<Option<LiquidMesh>> = (0..group_count).map(|_| None).collect();
         let mut group_footprints: Vec<Option<FootprintTris>> =
-            (0..root.group_count()).map(|_| None).collect();
-        for gi in 0..root.group_count() {
-            let group_url = format!("mpq://{stem}_{gi:03}.wmo");
-            let Ok(gbytes) = ctx.read_asset_bytes(group_url).await else {
-                continue; // a missing or unreadable group is skipped
+            (0..group_count).map(|_| None).collect();
+        let mut group_movement: Vec<Option<Arc<benilla_movement::wmo::Group>>> =
+            vec![None; group_count];
+
+        for (gi, parsed) in parsed_groups.into_iter().enumerate() {
+            let Some(g) = parsed? else {
+                continue;
             };
-            if let (Some(h), Some(nav)) =
-                (wmo_group_header(&gbytes), group_nav.get_mut(gi as usize))
+            group_loaded[gi] = true;
+            if let (
+                Some((flags, ref_start, ref_count, area_table_id, fog_indices, liq)),
+                Some(nav),
+            ) = (g.nav, group_nav.get_mut(gi))
             {
-                nav.flags = h.flags;
-                nav.ref_start = h.portal_ref_start;
-                nav.ref_count = h.portal_ref_count;
-                nav.area_table_id = h.area_table_id;
-                nav.fog_indices = h.fog_indices;
-                nav.group_liquid =
-                    liquid_rule.flood(h.group_liquid, h.flags, wmo_group_has_liquid_grid(&gbytes));
+                nav.flags = flags;
+                nav.ref_start = ref_start;
+                nav.ref_count = ref_count;
+                nav.area_table_id = area_table_id;
+                nav.fog_indices = fog_indices;
+                nav.group_liquid = liq;
             }
-            // One walking gather feeds both the per-group faces and the flat collider.
-            let mut gpos: Vec<[f32; 3]> = Vec::new();
-            let mut gidx: Vec<u32> = Vec::new();
-            accumulate_wmo_group_collision(&gbytes, &mut gpos, &mut gidx);
-            if let Some(tris) = group_collision_tris.get_mut(gi as usize) {
-                for t in gidx.as_chunks::<3>().0 {
-                    if let (Some(&a), Some(&b), Some(&c)) = (
-                        gpos.get(t[0] as usize),
-                        gpos.get(t[1] as usize),
-                        gpos.get(t[2] as usize),
-                    ) {
-                        tris.push([a, b, c]);
-                    }
-                }
-            }
+            group_collision_tris[gi] = g.collision_tris;
             let base = col_pos.len() as u32;
-            col_pos.extend_from_slice(&gpos);
-            col_idx.extend(gidx.iter().map(|i| i + base));
-            accumulate_wmo_group_camera_collision(&gbytes, &mut cam_pos, &mut cam_idx);
-            accumulate_wmo_group_pick_collision(
-                &gbytes,
-                &material_blended,
-                (&mut pick_pos, &mut pick_idx),
-                (&mut blend_pos, &mut blend_idx),
-            );
-            let (mut dpos, mut didx): (Vec<[f32; 3]>, Vec<u32>) = (Vec::new(), Vec::new());
-            accumulate_wmo_group_camera_only_collision(&gbytes, &mut dpos, &mut didx);
-            if let Some(tris) = group_camera_only_tris.get_mut(gi as usize) {
-                for t in didx.as_chunks::<3>().0 {
-                    if let (Some(&a), Some(&b), Some(&c)) = (
-                        dpos.get(t[0] as usize),
-                        dpos.get(t[1] as usize),
-                        dpos.get(t[2] as usize),
-                    ) {
-                        tris.push([a, b, c]);
-                    }
-                }
-            }
-            let subs = wmo_group_submeshes(&gbytes, &root).map_err(to_io)?;
-            // The reference walks MODR and MOLR.
-            if let Some(slot) = group_doodad_refs.get_mut(gi as usize) {
-                *slot = wmo_group_doodad_refs(&gbytes);
-            }
-            if let Some(slot) = group_light_refs.get_mut(gi as usize) {
-                *slot = wmo_group_light_refs(&gbytes);
-            }
-            if let Some(slot) = group_footprints.get_mut(gi as usize) {
-                *slot = wmo_group_footprint_tris(&gbytes, &root);
-            }
-            if let Some(slot) = group_liquids.get_mut(gi as usize) {
-                *slot = wmo_group_liquid_mesh(&gbytes, liquid_rule);
-            }
-            for sub in subs {
+            col_pos.extend_from_slice(&g.gpos);
+            col_idx.extend(g.gidx.iter().map(|i| i + base));
+            let cbase = cam_pos.len() as u32;
+            cam_pos.extend_from_slice(&g.cam_pos);
+            cam_idx.extend(g.cam_idx.iter().map(|i| i + cbase));
+            let pbase = pick_pos.len() as u32;
+            pick_pos.extend_from_slice(&g.pick_pos);
+            pick_idx.extend(g.pick_idx.iter().map(|i| i + pbase));
+            let bbase = blend_pos.len() as u32;
+            blend_pos.extend_from_slice(&g.blend_pos);
+            blend_idx.extend(g.blend_idx.iter().map(|i| i + bbase));
+            link_interior[gi] = g.link_interior;
+            link_ground[gi] = g.link_ground;
+            group_detail_tris[gi] = g.detail_tris;
+            group_doodad_refs[gi] = g.doodad_refs;
+            group_occluder_segments[gi] = g.occluder_segments;
+            group_footprints[gi] = g.footprints;
+            group_liquids[gi] = g.liquid;
+            group_movement[gi] = g.movement;
+            for sub in g.subs {
+                let texture = sub
+                    .texture
+                    .as_deref()
+                    .map(|t| ctx.load::<Image>(crate::texture_url(t, (sub.wrap_x, sub.wrap_y))));
+                // Stage 1 of the Env, EnvMetal and Composite effects: MOMT texture 2.
                 // Lowercased: Bevy's loader lookup is case-sensitive, and an uppercase `.BLP` falls
                 // to type-based resolution, ambiguous with Bevy's own image loader.
-                let texture = sub.texture.as_deref().map(|t| {
-                    ctx.load::<Image>(format!(
-                        "mpq://{}",
-                        t.replace('\\', "/").to_ascii_lowercase()
-                    ))
-                });
+                let texture2 = sub
+                    .combiner
+                    .as_ref()
+                    .and_then(|c| c.texture2.as_deref())
+                    .map(|t| {
+                        ctx.load::<Image>(format!(
+                            "mpq://{}",
+                            t.replace('\\', "/").to_ascii_lowercase()
+                        ))
+                    });
                 submeshes.push(ModelSubmesh {
                     texture,
-                    texture2: None, // a WMO batch draws one stage
+                    texture2,
                     skin_slot: sub.skin_slot,
                     geoset_id: 0,
                     char_slot: None,
@@ -544,12 +808,12 @@ impl AssetLoader for WmoModelLoader {
         }
         let doodad_owner = modr_owners(root.doodads().len(), &group_doodad_refs);
         let doodad_groups = modr_refs(root.doodads().len(), &group_doodad_refs);
+        let doodad_modr = modr_indices(root.doodads().len(), &doodad_groups, &group_doodad_refs);
         let doodad_base = resolve_doodad_bases(
             root.doodads(),
             root.group_infos(),
             &doodad_owner,
             &doodad_groups,
-            &group_light_refs,
         );
 
         let collision = (!col_idx.is_empty()).then_some(CollisionMesh {
@@ -574,41 +838,56 @@ impl AssetLoader for WmoModelLoader {
             collision_tri_bounds(&group_collision_tris);
         let group_footprint_bounds = footprint_tri_bounds(&group_footprints);
         let group_collision_grids = collision_tri_grids(&group_collision_tris);
+        let group_detail_grids = collision_tri_grids(&group_detail_tris);
         let group_footprint_grids = footprint_tri_grids(&group_footprints);
+        let movement = Arc::new(crate::movement::wmo_model(
+            &bytes,
+            root.group_infos(),
+            root.material_ground_types(),
+            root.portals(),
+            group_movement,
+        ));
         Ok(WmoModel {
             wmo_id: benilla_formats::wmo_root_id(&bytes),
+            // The path hash folds case and `/` to `\`, so this matches the raw model reference.
+            hash: benilla_formats::sstr_hash(root_path.as_bytes()),
             root_bbox: benilla_formats::wmo_root_bbox(&bytes),
+            convex_volume: benilla_formats::wmo_root_convex_volume(&bytes),
             submeshes,
             submesh_group,
             portal_vertices: portals.vertices.clone(),
             portal_infos: portals.infos.clone(),
             portal_refs: portals.refs.clone(),
             group_nav,
+            group_occluder_segments,
+            group_loaded,
             fogs: root.fogs().to_vec(),
             skybox: root.skybox().map(str::to_owned),
             group_collision_tris,
-            group_camera_only_tris,
+            group_detail_tris,
+            group_detail_grids,
             group_collision_bounds,
             group_collision_grids,
             collision_bounds,
             collision,
             collision_camera,
+            link_faces: WmoLinkFaces::new(link_interior, link_ground),
             collision_pick,
             collision_decal_blended,
             doodads: root.doodads().to_vec(),
             doodad_sets: root.doodad_sets().to_vec(),
-            lights: parse_wmo_lights(&bytes),
             group_bounds: root.group_infos().to_vec(),
             doodad_base,
             doodad_owner,
             doodad_groups,
+            doodad_modr,
             group_footprints,
-            material_ground_type: root.material_ground_types(),
             material_diff_color: root.material_diff_colors(),
             group_footprint_bounds,
             group_footprint_grids,
-            group_light_refs,
             group_liquids,
+            group_doodad_refs,
+            movement: Some(movement),
         })
     }
 
@@ -675,6 +954,7 @@ mod doodad_base_tests {
             interior,
             show_skybox: false,
             liquid_queried: !interior,
+            flags: if interior { 0 } else { 0x8 },
             bbox_min: [-1.0; 3],
             bbox_max: [1.0; 3],
         }
@@ -720,7 +1000,7 @@ mod doodad_base_tests {
     }
 
     #[test]
-    fn modr_ownership_picks_the_lane_and_the_light_refs() {
+    fn modr_ownership_picks_the_lane() {
         let doodads = vec![
             prop([90, 86, 141, 255]), // owned by interior group 0
             prop([90, 86, 141, 255]), // owned by exterior group 1
@@ -728,14 +1008,12 @@ mod doodad_base_tests {
         ];
         let groups = [grp(true), grp(false)];
         let modr = vec![vec![0u16], vec![1u16]];
-        let molr = vec![vec![7u16, 9u16], vec![3u16]];
         let owner = modr_owners(doodads.len(), &modr);
         let refs = modr_refs(doodads.len(), &modr);
         assert_eq!(owner, vec![Some(0), Some(1), None]);
-        let bases = resolve_doodad_bases(&doodads, &groups, &owner, &refs, &molr);
+        let bases = resolve_doodad_bases(&doodads, &groups, &owner, &refs);
         match &bases[0] {
             DoodadBase::Interior(b) => {
-                assert_eq!(b.light_refs, vec![7, 9]);
                 assert_eq!(b.diffuse.map(|v| (v * 255.0).round() as u8), [90, 86, 141]);
                 assert_eq!(b.ambient.map(|v| (v * 255.0).round() as u8), [61, 59, 96]);
             }
@@ -754,7 +1032,6 @@ mod doodad_base_tests {
         let groups = [grp(true), grp(false), grp(true)];
         // g0 names both props, g1 (exterior) names only prop 0, g2 (interior) names only prop 1.
         let modr = vec![vec![0u16, 1u16], vec![0u16], vec![1u16]];
-        let molr = vec![vec![7u16], Vec::new(), vec![4u16]];
         let owner = modr_owners(doodads.len(), &modr);
         let refs = modr_refs(doodads.len(), &modr);
         assert_eq!(
@@ -762,7 +1039,7 @@ mod doodad_base_tests {
             vec![Some(0), Some(0)],
             "g0 is the first referrer of both"
         );
-        let bases = resolve_doodad_bases(&doodads, &groups, &owner, &refs, &molr);
+        let bases = resolve_doodad_bases(&doodads, &groups, &owner, &refs);
         assert_eq!(
             bases[0],
             DoodadBase::Exterior,
@@ -772,7 +1049,6 @@ mod doodad_base_tests {
             DoodadBase::Interior(b) => {
                 assert_eq!(b.ambient, [0.0; 3]);
                 assert_eq!(b.diffuse, [0.0; 3]);
-                assert_eq!(b.light_refs, vec![7]);
             }
             other => panic!("interior-only prop must keep the MODD-colour lane, got {other:?}"),
         }
@@ -825,13 +1101,7 @@ mod doodad_base_tests {
                 .any(|&g| !root.group_infos()[g as usize].interior),
             "…and an EXTERIOR group also names it — the case exterior-wins decides"
         );
-        let bases = resolve_doodad_bases(
-            root.doodads(),
-            root.group_infos(),
-            &owner,
-            &groups,
-            &vec![Vec::new(); root.group_count() as usize],
-        );
+        let bases = resolve_doodad_bases(root.doodads(), root.group_infos(), &owner, &groups);
         assert_eq!(
             bases[arch],
             DoodadBase::Exterior,
@@ -839,25 +1109,8 @@ mod doodad_base_tests {
         );
     }
 
-    /// Northshire Abbey's group 3 has no MOLR, and its candle stand takes no point light in the
-    /// reference, its own flame included.
     #[test]
-    fn no_molr_means_no_point_lights_at_all() {
-        let bases = resolve_doodad_bases(
-            &[prop([120, 110, 150, 255])],
-            &[grp(true)],
-            &[Some(0)],
-            &[Arc::from(vec![0u16])],
-            &[Vec::new()],
-        );
-        match &bases[0] {
-            DoodadBase::Interior(b) => assert!(b.light_refs.is_empty()),
-            other => panic!("expected interior base, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_shared_modd_takes_its_first_referencing_groups_molr() {
+    fn a_shared_modd_is_owned_by_its_first_referencing_group() {
         // g0 names doodad 2; g1 names 0 and 2; g2 names 1, plus a ref past the end of the list.
         let modr = vec![vec![2u16], vec![0u16, 2u16], vec![1u16, 99u16]];
         assert_eq!(
@@ -883,5 +1136,71 @@ mod doodad_base_tests {
         // A doodad named twice by one group counts once.
         assert_eq!(&*modr_refs(1, &[vec![0u16, 0u16]])[0], &[0]);
         assert!(modr_refs(2, &[])[0].is_empty());
+    }
+
+    /// Each prop's per-group MODR index at load matches its first position in that group's refs.
+    #[test]
+    fn each_prop_carries_its_modr_index_in_every_referencing_group() {
+        let modr = vec![vec![2u16], vec![1u16, 0u16, 2u16], vec![2u16, 1u16]];
+        let groups = modr_refs(3, &modr);
+        let idx = modr_indices(3, &groups, &modr);
+        assert_eq!(&*idx[0], &[1], "doodad 0 sits at g1 index 1");
+        assert_eq!(&*idx[1], &[0, 1], "g1 index 0, g2 index 1");
+        assert_eq!(&*idx[2], &[0, 2, 0], "g0 index 0, g1 index 2, g2 index 0");
+        assert_eq!(
+            &*modr_indices(1, &modr_refs(1, &[vec![0u16, 0u16]]), &[vec![0u16, 0u16]])[0],
+            &[0]
+        );
+        assert!(modr_indices(2, &modr_refs(2, &[]), &[])[0].is_empty());
+    }
+}
+
+#[cfg(test)]
+mod antiportal_tests {
+    use super::*;
+
+    fn chunk(magic: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(magic);
+        v.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        v.extend_from_slice(payload);
+        v
+    }
+
+    fn group_named(offset: u32) -> Vec<u8> {
+        let mut payload = vec![0u8; 68];
+        payload[0..4].copy_from_slice(&offset.to_le_bytes());
+        payload.extend(chunk(b"YPOM", &[0, 0]));
+        payload.extend(chunk(b"IVOM", &[0, 0, 1, 0, 2, 0]));
+        let mut movt = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 10.0], [2.0, 0.0, 8.0]] {
+            for c in p {
+                movt.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        payload.extend(chunk(b"TVOM", &movt));
+        let mut group = Vec::new();
+        group.extend(chunk(b"REVM", &17u32.to_le_bytes()));
+        group.extend(chunk(b"PGOM", &payload));
+        group
+    }
+
+    /// The loader takes occluder segments only from a group its MOGP name offset resolves to
+    /// `antiportal` in the root's MOGN table (`0x7d8448`).
+    #[test]
+    fn only_the_antiportal_named_group_yields_occluder_segments() {
+        let mut root_bytes = Vec::new();
+        root_bytes.extend(chunk(b"DHOM", &[0u8; 64]));
+        root_bytes.extend(chunk(b"NGOM", b"room\0antiportal\0"));
+        let root = parse_wmo_root(&root_bytes).expect("a synthetic root");
+        let rule = benilla_formats::WmoLiquidRule::for_root(&root);
+        let anti = parse_wmo_group(&group_named(5), &root, &[], rule)
+            .expect("the antiportal group parses")
+            .occluder_segments;
+        assert_eq!(anti, vec![([1.0, 0.0, 10.0], [2.0, 0.0, 8.0])]);
+        let plain = parse_wmo_group(&group_named(0), &root, &[], rule)
+            .expect("the room group parses")
+            .occluder_segments;
+        assert!(plain.is_empty(), "a group named room yields no occluders");
     }
 }

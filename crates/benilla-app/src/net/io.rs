@@ -16,7 +16,7 @@
 //! hands it the [`WorldWriter`] over a swap channel, and a logout takes it back, so there is only
 //! ever one writer.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -35,6 +35,14 @@ use super::{CharRequest, ClientCommand, ParkRequest, ParkSender, RealmRequest};
 /// tell a silent server from a dead socket for the runaway watch ([`crate::net::motion`]).
 pub(crate) static INBOUND_PACKETS: AtomicU64 = AtomicU64::new(0);
 static LAST_INBOUND_UNIX_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The world connection's byte counters, `GetNetStats`' bandwidths: each message read counts its
+/// opcode and body (`0x633354`), each send its opcode word and body (`0x632be0`); both wrap as the
+/// reference's 32-bit counters and reset as the connection opens (`0x63208b`, `0x632091`).
+static WORLD_BYTES_IN: AtomicU32 = AtomicU32::new(0);
+static WORLD_BYTES_OUT: AtomicU32 = AtomicU32::new(0);
+/// Whether the outbound opcode trace (tag `out`) is armed.
+static TRACE_OUT: AtomicBool = AtomicBool::new(false);
 
 /// Counts one packet, parsed or skipped: either proves the socket is alive.
 /// One dungeon finder send on the wire.
@@ -127,14 +135,15 @@ const REALM_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
 /// more than twice (`WorldSocket::_HandlePing`), so this must not shrink.
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Round trips [`PingClock`] keeps: 15. The reference's ring (`conn+0x1a6c`) has 16 slots, but
+/// Round trips [`PingClock`] keeps: 15. The reference's ring (`conn+0x2e54`) has 16 slots, but
 /// `read == write` means empty and the pong handler advances the read index, so at most 15 are
 /// ever averaged.
 const RTT_RING: usize = 15;
 
-/// The connection's ping stats, the reference's per-connection block (`conn+0x1a6c` ring,
-/// `+0x1aac/+0x1ab0` head and tail, `+0x1a64` send stamp, `+0x1a68` expected sequence) under one
-/// lock, as `conn+0x1ac0` guards it for the pong handler and `GetNetStats`.
+/// The connection's ping stats, the reference's per-connection block (`conn+0x2e54` ring,
+/// `+0x2e94/+0x2e98` head and tail, `+0x2e4c` send stamp, `+0x2e50` expected sequence) under one
+/// lock, as `conn+0x2ea8` guards it for the pong handler (`0x6325e5`) and `GetNetStats`
+/// (`0x6320d8`).
 ///
 /// The write thread stamps each `CMSG_PING`; the read thread times the `SMSG_PONG` the instant it
 /// lands, as the reference's receive path hands it to the pong handler inline, since timing it in
@@ -144,12 +153,14 @@ const RTT_RING: usize = 15;
 pub(crate) struct PingClock {
     /// Sequence of the latest ping sent, counting from 1 per connection.
     pub(crate) sequence: u32,
-    /// When that ping went out.
+    /// When that ping went out; before the first, when the connect completed (`0x6320aa`).
     pub(crate) sent_at: Option<Instant>,
     /// The last round trip (ms), sent as the next ping's `lastRtt` as the reference does.
     pub(crate) last_rtt_ms: Option<u32>,
     /// The latest [`RTT_RING`] round trips (ms), oldest first.
     rtt_ring: std::collections::VecDeque<u32>,
+    /// When the world connection's connect completed (stored at `0x632085`); `None` before the first.
+    opened_at: Option<Instant>,
 }
 
 impl PingClock {
@@ -163,7 +174,7 @@ impl PingClock {
     }
 
     /// The filing half of [`Self::record_pong`], apart so a test can give exact milliseconds.
-    fn file_rtt(&mut self, rtt: u32) {
+    pub(crate) fn file_rtt(&mut self, rtt: u32) {
         self.last_rtt_ms = Some(rtt);
         if self.rtt_ring.len() == RTT_RING {
             self.rtt_ring.pop_front();
@@ -181,10 +192,60 @@ impl PingClock {
         Some((sum / self.rtt_ring.len() as u64) as u32)
     }
 
-    /// Forgets this connection's measurements.
+    /// Forgets this connection's measurements; the connect and send stamps stay.
     pub(crate) fn clear(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            opened_at: self.opened_at,
+            sent_at: self.sent_at,
+            ..Self::default()
+        };
     }
+
+    /// The connection opens (`0x632060`): the connect stamp (`0x632085`), the byte counters
+    /// (`0x63208b`, `0x632091`) and the ring (`0x632097`, `0x63209d`) reset, and the send stamp
+    /// set to now (`0x6320a3`-`0x6320aa`).
+    pub(crate) fn open(&mut self) {
+        self.clear();
+        let now = Instant::now();
+        self.opened_at = Some(now);
+        self.sent_at = Some(now);
+        WORLD_BYTES_IN.store(0, Ordering::Relaxed);
+        WORLD_BYTES_OUT.store(0, Ordering::Relaxed);
+    }
+
+    /// `GetNetStats`' counters (`0x6320d0`); `None` before any connection.
+    pub(crate) fn stats(&self) -> Option<benilla_ui::script::NetStats> {
+        let opened = self.opened_at?;
+        Some(benilla_ui::script::NetStats {
+            bytes_in: WORLD_BYTES_IN.load(Ordering::Relaxed),
+            bytes_out: WORLD_BYTES_OUT.load(Ordering::Relaxed),
+            age_ms: opened.elapsed().as_millis().min(u128::from(u32::MAX)) as u32,
+            latency_ms: self.avg_latency_ms().unwrap_or(0),
+        })
+    }
+}
+
+/// A received message's bytes: its 2-byte opcode and its body (`0x633354`).
+fn count_received(_opcode: u16, body_len: usize) {
+    WORLD_BYTES_IN.fetch_add(received_bytes(body_len), Ordering::Relaxed);
+}
+
+/// What [`count_received`] adds: the message store's size, opcode included (`0x63334b`).
+fn received_bytes(body_len: usize) -> u32 {
+    body_len as u32 + 2
+}
+
+/// A sent message's bytes: its 4-byte opcode word and its body (`0x632be0`), and the outbound trace.
+fn count_sent(opcode: u16, body_len: usize) {
+    WORLD_BYTES_OUT.fetch_add(sent_bytes(body_len), Ordering::Relaxed);
+    if TRACE_OUT.load(Ordering::Relaxed) {
+        trace_out(opcode, body_len);
+    }
+}
+
+/// What [`count_sent`] adds: the store's unread bytes, the opcode word included (`0x632b68`).
+fn sent_bytes(body_len: usize) -> u32 {
+    body_len as u32 + 4
 }
 
 /// Cap on send warnings per connection, so a movement stream during an outage cannot flood the log.
@@ -229,7 +290,7 @@ enum Cycle {
 pub(super) enum WriterSwap {
     /// A world entry's writer. `fresh_link` is the connection's first entry, whose ping block
     /// starts empty; a later entry on the same link keeps it, as the reference's lives on the
-    /// connection (`conn+0x1a6c`).
+    /// connection (`conn+0x2e54`).
     Install {
         writer: WorldWriter,
         fresh_link: bool,
@@ -253,10 +314,10 @@ pub(super) struct NetHandles {
 
 /// Spawns the read thread with its park and cycle loop, and the one long-lived write thread.
 pub(super) fn spawn_net(connect: bool) -> NetHandles {
-    // The outbound opcode trace (tag `out`), armed before any thread can send.
-    if benilla_assets::trace::enabled_for("out") {
-        benilla_protocol::observe_sends(trace_out);
-    }
+    // The byte counters and the outbound opcode trace (tag `out`), armed before any thread can send.
+    TRACE_OUT.store(benilla_assets::trace::enabled_for("out"), Ordering::Relaxed);
+    benilla_protocol::observe_sends(count_sent);
+    benilla_protocol::observe_receives(count_received);
     let (events_tx, events_rx) = crossbeam_channel::unbounded();
     let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
     let (park_tx, park_rx) = crossbeam_channel::unbounded::<ParkRequest>();
@@ -671,7 +732,12 @@ fn world(
         // would close the dialog while this thread held its place and entered the world anyway.
         let mut on_queue = |event: benilla_protocol::WorldConnectEvent| {
             match event {
-                benilla_protocol::WorldConnectEvent::Connected => stage(LoginStage::WorldConnected),
+                benilla_protocol::WorldConnectEvent::Connected => {
+                    // The connect completes: stamped at `0x46851e`, the connected callback
+                    // (`0x632060`, called at `0x468530`) takes that stamp and resets the counters.
+                    ping_clock.lock_recover().open();
+                    stage(LoginStage::WorldConnected);
+                }
                 benilla_protocol::WorldConnectEvent::Queued(position) => {
                     let _ = events_tx.send(SessionEvent::LoginQueued {
                         position,
@@ -908,6 +974,7 @@ fn world(
                         if !reply_announced {
                             if let Some(hidden) = hidden_addons(&session) {
                                 reply_announced = true;
+                                persist_addon_info_files(session.addon_records());
                                 bevy::log::info!(
                                     "net: SMSG_ADDON_INFO at the park — {} hidden from the AddOn index space",
                                     hidden.len()
@@ -968,7 +1035,7 @@ fn world(
             // world reopens it; back at the park, a realm list query dials it again ([`query`]).
             logon.close();
             // No `CMSG_SET_ACTIVE_MOVER` here: it waits for our own player's create, as the
-            // reference's does (`super::enter_world_on_self_create`); a server may drop it before then.
+            // reference's does (`super::enter_world_at_create`); a server may drop it before then.
             session.player_login(refuse_once(guid))?;
 
             let billing_time_rested = session.billing_time_rested();
@@ -979,6 +1046,9 @@ fn world(
             // answers every login on it.
             let statuses = session.addon_info().map(<[u8]>::to_vec);
             let addon_info = hidden_addons(&session);
+            if !reply_announced {
+                persist_addon_info_files(session.addon_records());
+            }
             match (&statuses, &addon_info) {
                 (Some(statuses), Some(hidden)) => bevy::log::info!(
                     "net: SMSG_ADDON_INFO — {} record(s), {} hidden from the AddOn index space",
@@ -993,6 +1063,9 @@ fn world(
                 return Ok(WorldEnd::Cycle(Cycle::Exit));
             }
             let (mut reader, writer) = session.into_split()?;
+            // The audit starts over here, on the read thread before its first packet, so an ask
+            // read before the write thread takes the writer stays owed.
+            super::wire_audit::reset(writer.mover());
             // Installed before the entry is announced, so the app's first command finds it.
             let install = WriterSwap::Install {
                 writer,
@@ -1237,7 +1310,6 @@ fn apply_swap(
             writer: w,
             fresh_link,
         } => {
-            super::wire_audit::reset(w.mover());
             *writer = Some(w);
             *warned = 0;
             // Sequence 1 is the new socket's first ping, so an old socket's pong cannot match.
@@ -1342,28 +1414,51 @@ pub(super) fn writer_loop(
                     ClientCommand::Move {
                         kind,
                         flags,
+                        flags2,
                         pos,
                         orientation,
                         pitch,
                         fall_time,
                         jump,
                         transport,
+                        time,
                     } => w.send_movement(
                         kind.opcode(),
+                        match kind {
+                            super::MoveKind::ChangeSeats { vehicle, seat } => Some((vehicle, seat)),
+                            _ => None,
+                        },
                         flags,
+                        flags2,
                         pos,
                         orientation,
                         pitch,
                         fall_time,
                         jump,
                         transport,
+                        time,
                     ),
                     ClientCommand::MoveSplineDone {
                         flags,
+                        flags2,
                         pos,
                         orientation,
+                        pitch,
+                        fall_time,
+                        jump,
+                        transport,
                         spline_id,
-                    } => w.move_spline_done(flags, pos, orientation, spline_id),
+                    } => w.move_spline_done(
+                        flags,
+                        flags2,
+                        pos,
+                        orientation,
+                        pitch,
+                        fall_time,
+                        jump,
+                        transport,
+                        spline_id,
+                    ),
                     ClientCommand::MoveTimeSkipped { guid, lag_ms } => {
                         w.move_time_skipped(guid, lag_ms)
                     }
@@ -1377,6 +1472,7 @@ pub(super) fn writer_loop(
                         counter,
                         speed,
                         flags,
+                        flags2,
                         pos,
                         orientation,
                         pitch,
@@ -1389,6 +1485,7 @@ pub(super) fn writer_loop(
                         counter,
                         speed,
                         flags,
+                        flags2,
                         pos,
                         orientation,
                         pitch,
@@ -1413,13 +1510,6 @@ pub(super) fn writer_loop(
                         super::VehicleCommand::ByGuid { opcode, guid } => {
                             w.vehicle_guid(opcode, guid)
                         }
-                        super::VehicleCommand::Controlled {
-                            mover,
-                            flags,
-                            pos,
-                            orientation,
-                            seat,
-                        } => w.controlled_vehicle(mover, flags, (pos, orientation), seat),
                         super::VehicleCommand::ProjectileHit {
                             caster,
                             spell,
@@ -1431,17 +1521,32 @@ pub(super) fn writer_loop(
                     ClientCommand::NotActiveMover {
                         guid,
                         flags,
+                        flags2,
                         pos,
                         orientation,
+                        pitch,
                         fall_time,
-                    } => w.move_not_active_mover(guid, flags, pos, orientation, fall_time),
+                        jump,
+                        transport,
+                    } => w.move_not_active_mover(
+                        guid,
+                        flags,
+                        flags2,
+                        pos,
+                        orientation,
+                        pitch,
+                        fall_time,
+                        jump,
+                        transport,
+                    ),
                     ClientCommand::FarSight { engage } => w.far_sight(engage),
+                    ClientCommand::ZoneReport { zone_id } => w.zone_update(zone_id),
                     ClientCommand::TeleportAck { guid, counter } => w.teleport_ack(guid, counter),
                     ClientCommand::WorldportAck => w.worldport_ack(),
                     ClientCommand::SetSelection { guid } => w.set_selection(guid),
                     ClientCommand::GetMirrorImageData { guid } => w.get_mirror_image_data(guid),
                     ClientCommand::CancelAutoRepeat => w.cancel_auto_repeat(),
-                    ClientCommand::CancelCast { spell_id } => w.cancel_cast(spell_id),
+                    ClientCommand::CancelCast { spell_id, count } => w.cancel_cast(count, spell_id),
                     ClientCommand::CancelChannelling { spell_id } => w.cancel_channelling(spell_id),
                     ClientCommand::Chat {
                         kind,
@@ -1460,9 +1565,15 @@ pub(super) fn writer_loop(
                         }
                     },
                     // The distribution is an enum, so its map to a chat type is total.
-                    ClientCommand::AddonMessage { distribution, text } => {
-                        w.send_addon_message(super::addon_wire_chat_type(distribution), &text)
-                    }
+                    ClientCommand::AddonMessage {
+                        distribution,
+                        target,
+                        text,
+                    } => w.send_addon_message(
+                        super::addon_wire_chat_type(distribution),
+                        target.as_deref(),
+                        &text,
+                    ),
                     ClientCommand::JoinChannel {
                         name,
                         password,
@@ -1475,6 +1586,7 @@ pub(super) fn writer_loop(
                     }
                     ClientCommand::ChannelList { name } => w.channel_list(&name),
                     ClientCommand::SetChannelWatch { name } => w.set_channel_watch(&name),
+                    ClientCommand::ClearChannelWatch => w.clear_channel_watch(),
                     ClientCommand::ChannelDisplayList { name } => w.channel_display_list(&name),
                     ClientCommand::RandomRoll { min, max } => w.random_roll(min, max),
                     ClientCommand::ChannelOwner { name } => w.channel_owner(&name),
@@ -1536,12 +1648,13 @@ pub(super) fn writer_loop(
                     }
                     ClientCommand::ItemQuery { entry, guid } => w.item_query(entry, guid),
                     ClientCommand::UseItem {
+                        count,
                         bag_index,
                         slot,
                         spell_id,
                         item_guid,
                         target,
-                    } => w.use_item(bag_index, slot, spell_id, item_guid, target),
+                    } => w.use_item(count, bag_index, slot, spell_id, item_guid, target),
                     ClientCommand::OpenItem { bag_index, slot } => w.open_item(bag_index, slot),
                     ClientCommand::WrapItem {
                         gift_bag,
@@ -1579,18 +1692,27 @@ pub(super) fn writer_loop(
                         slot,
                         count,
                     } => w.destroy_item(bag_index, slot, count),
-                    ClientCommand::CastSpell { spell_id, target } => w.cast_spell(spell_id, target),
+                    ClientCommand::CastSpell {
+                        count,
+                        spell_id,
+                        target,
+                    } => w.cast_spell(count, spell_id, target),
                     ClientCommand::CastSpellCorpse {
+                        count,
                         spell_id,
                         target,
                         corpse_guid,
-                    } => w.cast_spell_corpse(spell_id, target, corpse_guid),
-                    ClientCommand::CastSpellAtDest { spell_id, dest } => {
-                        w.cast_spell_at_dest(spell_id, dest)
-                    }
-                    ClientCommand::CastSpellAtSource { spell_id, src } => {
-                        w.cast_spell_at_source(spell_id, src)
-                    }
+                    } => w.cast_spell_corpse(count, spell_id, target, corpse_guid),
+                    ClientCommand::CastSpellAtDest {
+                        count,
+                        spell_id,
+                        dest,
+                    } => w.cast_spell_at_dest(count, spell_id, dest),
+                    ClientCommand::CastSpellAtSource {
+                        count,
+                        spell_id,
+                        src,
+                    } => w.cast_spell_at_source(count, spell_id, src),
                     ClientCommand::CancelAura { spell_id } => w.cancel_aura(spell_id),
                     ClientCommand::CancelMountAura => w.cancel_mount_aura(),
                     ClientCommand::DismissCritter { guid } => w.dismiss_critter(guid),
@@ -1607,11 +1729,13 @@ pub(super) fn writer_loop(
                         target_guid,
                     } => w.pet_action(pet_guid, packed, target_guid),
                     ClientCommand::PetCastSpell {
+                        count,
                         pet_guid,
                         spell_id,
                         target,
-                    } => w.pet_cast_spell(pet_guid, spell_id, target),
+                    } => w.pet_cast_spell(count, pet_guid, spell_id, target),
                     ClientCommand::PetCastTrajectory {
+                        count,
                         pet_guid,
                         spell_id,
                         shot,
@@ -1620,7 +1744,25 @@ pub(super) fn writer_loop(
                         pos,
                         orientation,
                     } => w.pet_cast_trajectory(
+                        count,
                         pet_guid,
+                        spell_id,
+                        &shot,
+                        flags,
+                        flags2,
+                        pos,
+                        orientation,
+                    ),
+                    ClientCommand::UpdateMissileTrajectory {
+                        caster,
+                        spell_id,
+                        shot,
+                        flags,
+                        flags2,
+                        pos,
+                        orientation,
+                    } => w.update_missile_trajectory(
+                        caster,
                         spell_id,
                         &shot,
                         flags,
@@ -1786,7 +1928,6 @@ pub(super) fn writer_loop(
                         rated,
                     } => w.battlemaster_join_arena(battlemaster, slot, as_group, rated),
                     ClientCommand::BattlefieldStatusRequest => w.battlefield_status(),
-                    ClientCommand::PetUnlearn { trainer } => w.pet_unlearn(trainer),
                     ClientCommand::BankerActivate { guid } => w.banker_activate(guid),
                     ClientCommand::SpellClick { guid } => w.spell_click(guid),
                     ClientCommand::BuyBankSlot { guid } => w.buy_bank_slot(guid),
@@ -1846,17 +1987,22 @@ pub(super) fn writer_loop(
                     ClientCommand::PageTextQuery { page_id, guid } => {
                         w.page_text_query(page_id, guid)
                     }
-                    ClientCommand::CastSpellGameObject { spell_id, go_guid } => {
-                        w.cast_spell_gameobject(spell_id, go_guid)
-                    }
+                    ClientCommand::CastSpellGameObject {
+                        count,
+                        spell_id,
+                        go_guid,
+                    } => w.cast_spell_gameobject(count, spell_id, go_guid),
                     ClientCommand::CastSpellItem {
+                        count,
                         spell_id,
                         item_guid,
-                    } => w.cast_spell_item(spell_id, item_guid),
-                    ClientCommand::CastSpellTradeItem { spell_id } => {
-                        w.cast_spell_trade_item(spell_id)
+                    } => w.cast_spell_item(count, spell_id, item_guid),
+                    ClientCommand::CastSpellTradeItem { count, spell_id } => {
+                        w.cast_spell_trade_item(count, spell_id)
                     }
-                    ClientCommand::CastSpellGlyph { spell_id } => w.cast_spell_glyph(spell_id),
+                    ClientCommand::CastSpellGlyph { count, spell_id } => {
+                        w.cast_spell_glyph(count, spell_id)
+                    }
                     ClientCommand::LootMasterGive { guid, slot, target } => {
                         w.loot_master_give(guid, slot, target)
                     }
@@ -2043,6 +2189,7 @@ pub(super) fn writer_loop(
                         mode,
                         apply,
                         flags,
+                        flags2,
                         pos,
                         orientation,
                         pitch,
@@ -2055,6 +2202,7 @@ pub(super) fn writer_loop(
                         mode,
                         apply,
                         flags,
+                        flags2,
                         (pos, orientation),
                         pitch,
                         fall_time,
@@ -2066,20 +2214,45 @@ pub(super) fn writer_loop(
                         counter,
                         height,
                         flags,
+                        flags2,
                         pos,
                         orientation,
-                    } => w.collision_height_ack(guid, counter, height, flags, (pos, orientation)),
+                        pitch,
+                        fall_time,
+                        jump,
+                        transport,
+                    } => w.collision_height_ack(
+                        guid,
+                        counter,
+                        height,
+                        flags,
+                        flags2,
+                        (pos, orientation),
+                        pitch,
+                        fall_time,
+                        jump,
+                        transport,
+                    ),
                     ClientCommand::KnockBackAck {
                         guid,
                         counter,
                         launch,
                         flags,
+                        flags2,
                         pos,
                         orientation,
+                        pitch,
                         transport,
-                    } => {
-                        w.knock_back_ack(guid, counter, launch, flags, (pos, orientation), transport)
-                    }
+                    } => w.knock_back_ack(
+                        guid,
+                        counter,
+                        launch,
+                        flags,
+                        flags2,
+                        (pos, orientation),
+                        pitch,
+                        transport,
+                    ),
                     ClientCommand::RepopRequest { automatic } => w.repop_request(automatic),
                     ClientCommand::CorpseQuery => w.corpse_query(),
                     ClientCommand::UiTimeRequest => w.ui_time_request(),
@@ -2147,12 +2320,23 @@ pub(super) fn writer_loop(
                     ClientCommand::SetRaidDifficulty { difficulty } => {
                         w.set_raid_difficulty(difficulty)
                     }
+                    ClientCommand::ChangePlayerDifficulty { difficulty } => {
+                        w.change_player_difficulty(difficulty)
+                    }
+                    ClientCommand::ReportBug {
+                        suggestion,
+                        content,
+                        description,
+                    } => w.report_bug(suggestion, &content, &description),
                     ClientCommand::DuelAccepted { arbiter } => w.duel_accepted(arbiter),
                     ClientCommand::DuelCancelled { arbiter } => w.duel_cancelled(arbiter),
                     ClientCommand::TogglePvp => w.toggle_pvp(),
                     ClientCommand::SetPvp { state } => w.set_pvp(state),
-                    ClientCommand::ToggleHelm => w.toggle_helm(),
-                    ClientCommand::ToggleCloak => w.toggle_cloak(),
+                    ClientCommand::ShowingHelm { show } => w.showing_helm(show),
+                    ClientCommand::ShowingCloak { show } => w.showing_cloak(show),
+                    ClientCommand::SetAllowLowLevelRaid { allow } => {
+                        w.set_allow_low_level_raid(allow)
+                    }
                     ClientCommand::ContactList { mask } => w.contact_list(mask),
                     ClientCommand::AddFriend { name, note } => w.add_friend(&name, &note),
                     ClientCommand::DelFriend { guid } => w.del_friend(guid),
@@ -2164,7 +2348,8 @@ pub(super) fn writer_loop(
                     ClientCommand::AddMute { name } => w.add_mute(&name),
                     ClientCommand::DelMute { guid } => w.del_mute(guid),
                     ClientCommand::Who { request } => w.who(&request),
-                    ClientCommand::ChatIgnored { guid } => w.chat_ignored(guid),
+                    ClientCommand::ChatIgnored { guid, reason } => w.chat_ignored(guid, reason),
+                    ClientCommand::ChatFiltered { guid } => w.chat_filtered(guid),
                     ClientCommand::GuildQuery { guild_id } => w.guild_query(guild_id),
                     ClientCommand::GuildCreate { name } => w.guild_create(&name),
                     ClientCommand::GuildInvite { name } => w.guild_invite(&name),
@@ -2272,6 +2457,50 @@ fn hidden_addons(session: &benilla_protocol::world::WorldSession) -> Option<Vec<
     })
 }
 
+/// Persist `.pub` (`0x5f4aa0`, `0x5f4f10`) and `.url` (`0x5f4b80`, `0x5f7a9c`) files under
+/// `Interface\AddOns\<n>\` from the server's `SMSG_ADDON_INFO` reply.
+fn persist_addon_info_files(records: Option<&[benilla_protocol::messages::AddonInfoRecord]>) {
+    let (Some(records), Some(root)) = (records, crate::local_state::addons_dir()) else {
+        return;
+    };
+    persist_addon_info_under(
+        &root,
+        records,
+        &benilla_protocol::messages::STOCK_SECURE_ADDONS_WOTLK,
+    );
+}
+
+fn persist_addon_info_under(
+    addons_root: &std::path::Path,
+    records: &[benilla_protocol::messages::AddonInfoRecord],
+    sent: &[benilla_protocol::messages::SecureAddon<'_>],
+) {
+    for (rec, addon) in records.iter().zip(sent) {
+        let dir = addons_root.join(addon.name);
+        if let Some(key) = &rec.public_key {
+            let mut bytes = Vec::with_capacity(257);
+            // `0x5f4f10` writes the info byte, not the key flag that gated this key.
+            bytes.push(rec.info_provided);
+            bytes.extend_from_slice(key);
+            let path = dir.join(format!("{}.pub", addon.name));
+            if let Err(e) = crate::local_state::write_atomic_bytes(&path, &bytes) {
+                bevy::log::warn!("addon info: cannot write {}: {e}", path.display());
+            }
+        }
+        if let Some(url) = &rec.url {
+            let path = dir.join(format!("{}.url", addon.name));
+            if url.is_empty() {
+                let _ = std::fs::remove_file(&path);
+            } else {
+                let body = format!("[InternetShortcut]\r\nURL={url}\r\n");
+                if let Err(e) = crate::local_state::write_atomic(&path, &body) {
+                    bevy::log::warn!("addon info: cannot write {}: {e}", path.display());
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod cycle_tests;
 
@@ -2344,5 +2573,97 @@ mod rtt_tests {
             "the dead socket's echo is dropped"
         );
         assert_eq!(clock.avg_latency_ms(), None);
+    }
+
+    /// The connect's callback stamps the send clock (`0x6320a3`-`0x6320aa`): before any ping, a
+    /// pong for sequence 0 times from the connect; the ring stays empty until one lands.
+    #[test]
+    fn the_open_stamps_the_send_clock() {
+        let mut clock = PingClock::default();
+        clock.file_rtt(80);
+        clock.open();
+        assert!(clock.sent_at.is_some(), "stamped at the connect");
+        assert_eq!(clock.avg_latency_ms(), None, "the ring reset (`0x632097`)");
+        clock.clear();
+        assert!(
+            clock.sent_at.is_some(),
+            "a fresh link's clear keeps the stamp"
+        );
+        assert!(
+            clock.record_pong(0).is_some(),
+            "sequence 0 against the stamp"
+        );
+        assert!(clock.record_pong(1).is_none());
+    }
+
+    /// `GetNetStats`' counters: a receipt adds its opcode and body (`0x633354`), a send its 4-byte
+    /// opcode word and body (`0x632be0`).
+    #[test]
+    fn the_byte_counters_count_opcode_and_body() {
+        assert_eq!(super::received_bytes(0), 2);
+        assert_eq!(super::received_bytes(37), 39);
+        assert_eq!(super::sent_bytes(0), 4);
+        assert_eq!(super::sent_bytes(37), 41);
+    }
+
+    /// The connect zeroes both counters (`0x63208b`, `0x632091`). Other tests' sessions may count
+    /// concurrently, so the check is that the large value is gone.
+    #[test]
+    fn the_open_resets_the_byte_counters() {
+        use std::sync::atomic::Ordering;
+        super::WORLD_BYTES_IN.store(u32::MAX / 2, Ordering::Relaxed);
+        super::WORLD_BYTES_OUT.store(u32::MAX / 2, Ordering::Relaxed);
+        let mut clock = PingClock::default();
+        assert!(clock.stats().is_none(), "no connection yet");
+        clock.open();
+        let stats = clock.stats().expect("open");
+        assert!(stats.bytes_in < u32::MAX / 4, "{}", stats.bytes_in);
+        assert!(stats.bytes_out < u32::MAX / 4, "{}", stats.bytes_out);
+        assert_eq!(stats.latency_ms, 0);
+    }
+
+    #[test]
+    fn addon_info_writes_pub_and_url_and_deletes_empty_url() {
+        let tmp = std::env::temp_dir().join(format!("benilla-addon-pub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let sent = &benilla_protocol::messages::STOCK_SECURE_ADDONS_WOTLK[..2];
+        let records = vec![
+            benilla_protocol::messages::AddonInfoRecord {
+                status: 1,
+                info_provided: 1,
+                public_key: Some([0xAB; 256]),
+                revision: Some(0),
+                url: Some("https://example.invalid/addon".to_owned()),
+            },
+            benilla_protocol::messages::AddonInfoRecord {
+                status: 2,
+                info_provided: 0,
+                public_key: None,
+                revision: None,
+                url: Some(String::new()),
+            },
+        ];
+        // Pre-seed a stale .url on the second addon to verify empty URL deletes it (`0x5f4b80`).
+        let second_dir = tmp.join(sent[1].name);
+        std::fs::create_dir_all(&second_dir).unwrap();
+        let second_url = second_dir.join(format!("{}.url", sent[1].name));
+        std::fs::write(&second_url, "[InternetShortcut]\r\nURL=old\r\n").unwrap();
+
+        super::persist_addon_info_under(&tmp, &records, sent);
+
+        let pub_bytes =
+            std::fs::read(tmp.join(sent[0].name).join(format!("{}.pub", sent[0].name))).unwrap();
+        assert_eq!(pub_bytes.len(), 257);
+        assert_eq!(pub_bytes[0], 1);
+        assert_eq!(&pub_bytes[1..], &[0xAB; 256]);
+        let url_text =
+            std::fs::read_to_string(tmp.join(sent[0].name).join(format!("{}.url", sent[0].name)))
+                .unwrap();
+        assert_eq!(
+            url_text,
+            "[InternetShortcut]\r\nURL=https://example.invalid/addon\r\n"
+        );
+        assert!(!second_url.exists(), "empty URL removes existing .url file");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -588,7 +588,7 @@ impl<A: Asset> Assets<A> {
     /// A system that applies accumulated asset change events to the [`Messages`] resource.
     ///
     /// [`Messages`]: bevy_ecs::message::Messages
-    pub(crate) fn asset_events(
+    pub fn asset_events(
         mut assets: ResMut<Self>,
         mut messages: MessageWriter<AssetEvent<A>>,
         asset_changes: Option<ResMut<AssetChanges<A>>>,
@@ -613,7 +613,7 @@ impl<A: Asset> Assets<A> {
     /// flush.
     ///
     /// [`asset_events`]: Self::asset_events
-    pub(crate) fn asset_events_condition(assets: Res<Self>) -> bool {
+    pub fn asset_events_condition(assets: Res<Self>) -> bool {
         !assets.queued_events.is_empty()
     }
 }

@@ -447,6 +447,30 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
+    // UpdateAddOnCPUUsage() (`0x511640`): refreshes the per-addon times, which accrue only under
+    // `scriptProfile` (see `debug_verbs`), so there is nothing to refresh.
+    g.set(
+        "UpdateAddOnCPUUsage",
+        lua.create_function(|_, _: MultiValue| Ok(()))?,
+    )?;
+    // GetAddOnCPUUsage(index or "name") (`0x511660`): the addon's milliseconds at the last update,
+    // 0 with profiling off; an index out of range raises as `GetAddOnMemoryUsage` does.
+    g.set(
+        "GetAddOnCPUUsage",
+        lua.create_function(|lua, key: Value| {
+            let model = lua
+                .app_data_ref::<crate::script::ModelCell>()
+                .expect("model");
+            addon_key(
+                lua,
+                &model,
+                &key,
+                "Usage: GetAddOnCPUUsage(index or \"name\")",
+            )?;
+            Ok(0.0)
+        })?,
+    )?;
+
     g.set(
         "LoadAddOn",
         lua.create_function(|lua, key: Value| {
@@ -636,7 +660,7 @@ fn load_bindings(lua: &Lua, name: &str, read: &Reader) {
         // Reported, not swallowed: otherwise a broken binding file leaves keys dead silently.
         Err(e) => {
             let host = format!("{name}/Bindings.xml: {e}");
-            log_error(lua, &host, &host);
+            log_error(lua, &host, Some(&host));
         }
     }
 }
@@ -670,7 +694,7 @@ fn load_saved_variables(lua: &Lua, i: usize) {
             Err(e) => {
                 // Present but unreadable is held, like a file that will not run.
                 let host = format!("{}: {e}", path.display());
-                log_error(lua, &host, &host);
+                log_error(lua, &host, Some(&host));
                 let mut model = crate::script::model_mut_of(lua);
                 if !model.held_saved_files.contains(&path) {
                     model.held_saved_files.push(path);
@@ -688,7 +712,7 @@ fn load_saved_variables(lua: &Lua, i: usize) {
             log_error(
                 lua,
                 &format!("{}: {e}", path.display()),
-                &super::stdlib::lua_message(&e),
+                Some(&super::stdlib::lua_message(&e)),
             );
             let mut model = crate::script::model_mut_of(lua);
             if !model.held_saved_files.contains(&path) {
@@ -716,9 +740,10 @@ const ADDONS_ROOT: &str = "Interface/AddOns/";
 
 /// Run the addon's `.toc` files in order, by the startup walk's rules: `.lua` is a chunk, anything
 /// else FrameXML, each path resolved against the including file's directory. `toc` is the `.toc`'s
-/// load record.
+/// load record. One fresh private table is shared by every `.lua` file in this load (`0x5f8200`).
 fn run_files(lua: &Lua, name: &str, read: &Reader, files: &[String], toc: &mut Status) {
     let provider = |req: &str| -> Option<Vec<u8>> { read(req) };
+    let addon_table = lua.create_table().expect("addon private table");
     for file in files {
         let path = crate::loader::join_ref(name, file);
         let install = format!("{ADDONS_ROOT}{path}");
@@ -734,11 +759,17 @@ fn run_files(lua: &Lua, name: &str, read: &Reader, files: &[String], toc: &mut S
             continue;
         };
         if lua_file {
-            if let Err(e) = run_chunk(lua, &bytes, &crate::script::addon_chunk_name(name, file)) {
+            if let Err(e) = run_chunk_with_addon(
+                lua,
+                &bytes,
+                &crate::script::addon_chunk_name(name, file),
+                name,
+                &addon_table,
+            ) {
                 log_error(
                     lua,
                     &format!("{name}/{file}: {e}"),
-                    &super::stdlib::lua_message(&e),
+                    Some(&super::stdlib::lua_message(&e)),
                 );
             }
             continue;
@@ -753,7 +784,15 @@ fn run_files(lua: &Lua, name: &str, read: &Reader, files: &[String], toc: &mut S
                 continue;
             }
         };
-        let report = crate::loader::load_into_under(lua, &doc, &path, &provider, ADDONS_ROOT);
+        let report = crate::loader::load_into_under_addon(
+            lua,
+            &doc,
+            &path,
+            &provider,
+            ADDONS_ROOT,
+            name,
+            &addon_table,
+        );
         let banner = crate::status::file_banner(&install);
         report.status.close_into(toc, framexml_debug(lua), banner);
         // Warnings take the `<Addon>/<file>` prefix; a bare loader warning names no document.
@@ -761,7 +800,7 @@ fn run_files(lua: &Lua, name: &str, read: &Reader, files: &[String], toc: &mut S
             crate::script::diagnostics::record_warning(lua, &format!("{name}/{file}: {w}"));
         }
         for (e, bare) in report.errors.into_iter().zip(report.bare_errors) {
-            log_error(lua, &format!("{name}/{file}: {e}"), &bare);
+            log_error(lua, &format!("{name}/{file}: {e}"), bare.as_deref());
         }
     }
 }
@@ -784,7 +823,7 @@ fn load_failure(lua: &Lua, msg: &str) {
 use crate::source::read_under;
 
 /// Run a chunk read off disk, BOM stripped: [`crate::script::UiScript::run_chunk`] for the
-/// demand-load path, which has no `UiScript`.
+/// demand-load path, which has no `UiScript` (used for `SavedVariables`, which get no varargs).
 fn run_chunk(lua: &Lua, bytes: &[u8], name: &str) -> mlua::Result<()> {
     lua.load(crate::source::chunk(bytes))
         .set_name(name)
@@ -792,13 +831,30 @@ fn run_chunk(lua: &Lua, bytes: &[u8], name: &str) -> mlua::Result<()> {
         .exec()
 }
 
+/// Run an addon `.lua` file chunk with `(addon_name, addon_table)` varargs (`0x818ed8`).
+fn run_chunk_with_addon(
+    lua: &Lua,
+    bytes: &[u8],
+    name: &str,
+    addon_name: &str,
+    addon_table: &mlua::Table,
+) -> mlua::Result<()> {
+    lua.load(crate::source::chunk(bytes))
+        .set_name(name)
+        .set_mode(mlua::ChunkMode::Text)
+        .call::<()>((addon_name, addon_table.clone()))
+}
+
 /// Record a demand-load error as the startup walk does ([`super::UiScript::report_script_error`]):
-/// a `Load` row and the host drain carry `host`, the player's error handler `bare`.
-fn log_error(lua: &Lua, host: &str, bare: &str) {
+/// a `Load` row and the host drain carry `host`, the player's error handler `bare` when not already
+/// dispatched synchronously.
+fn log_error(lua: &Lua, host: &str, bare: Option<&str>) {
     let host = format!("LoadAddOn: {host}");
     super::diagnostics::record_load_failure(lua, &host);
     let mut model = crate::script::model_mut_of(lua);
-    model.pending_error_dispatch.push(bare.to_string());
+    if let Some(bare) = bare {
+        model.pending_error_dispatch.push(bare.to_string());
+    }
     model.errors.push(host);
 }
 

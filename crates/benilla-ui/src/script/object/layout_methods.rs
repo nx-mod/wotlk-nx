@@ -25,8 +25,9 @@ fn frame_ladder_context(lua: &Lua, h: FrameHandle) -> (String, String) {
 }
 
 /// Populate `m`'s anchor and size methods.
-/// `SetSize(width, height)` (`0x49d7a0`): both axes through the object's own `SetWidth` and
-/// `SetHeight`, after the reference's usage check that both are numbers.
+/// `SetSize(width, height)` (`0x49d7a0`): after the protected gate (`0x49d7d3`) and the usage
+/// check that both are numbers, both axes natively (one virtual call, slot `+0x24`), never
+/// through a Lua override of `SetWidth` or `SetHeight`.
 pub(crate) fn set_size(lua: &Lua, (this, args): (Table, MultiValue)) -> mlua::Result<()> {
     let num = |v: Option<&Value>| -> mlua::Result<Option<f64>> {
         match v {
@@ -44,10 +45,7 @@ pub(crate) fn set_size(lua: &Lua, (this, args): (Table, MultiValue)) -> mlua::Re
             name.as_deref().unwrap_or(UNNAMED)
         )));
     };
-    this.get::<mlua::Function>("SetWidth")?
-        .call::<()>((this.clone(), w))?;
-    this.get::<mlua::Function>("SetHeight")?
-        .call::<()>((this.clone(), h))
+    crate::script::region_map::set_size_axes(lua, &this, w, h)
 }
 
 /// `GetSize()` (`0x49d6f0`): the object's own `GetWidth` and `GetHeight`.
@@ -417,6 +415,18 @@ pub(crate) fn eff_scale(model: &Model, h: FrameHandle) -> f32 {
 /// resolves and answers from the rect.
 fn size_get(lua: &Lua, this: &Table, ignore_rect: &Value, width: bool) -> mlua::Result<f32> {
     let h = frame_handle_of(lua, this)?;
+    let ignore = !matches!(ignore_rect, Value::Nil | Value::Boolean(false));
+    Ok(frame_size(lua, h, width, ignore))
+}
+
+/// The frame's size slot (read at `0x49d3e2`/`0x49d582`) in its own units, else, unless
+/// `ignore_rect`, its resolved span.
+pub(in crate::script) fn frame_size(
+    lua: &Lua,
+    h: FrameHandle,
+    width: bool,
+    ignore_rect: bool,
+) -> f32 {
     let set = {
         let model = lua
             .app_data_ref::<crate::script::ModelCell>()
@@ -426,15 +436,14 @@ fn size_get(lua: &Lua, this: &Table, ignore_rect: &Value, width: bool) -> mlua::
             .get(&h)
             .map_or(0.0, |i| if width { i.width } else { i.height })
     };
-    let ignore = !matches!(ignore_rect, Value::Nil | Value::Boolean(false));
-    if set != 0.0 || ignore {
-        return Ok(set);
+    if set != 0.0 || ignore_rect {
+        return set;
     }
     settle(lua);
     let model = lua
         .app_data_ref::<crate::script::ModelCell>()
         .expect("model");
-    Ok(size_read(&model, h, width))
+    size_read(&model, h, width)
 }
 
 fn size_read(model: &Model, h: FrameHandle, width: bool) -> f32 {
@@ -447,6 +456,96 @@ fn size_read(model: &Model, h: FrameHandle, width: bool) -> f32 {
         .get(&h)
         .map(|i| if width { i.width } else { i.height })
         .unwrap_or(0.0)
+}
+
+/// Direct `SetWidth` on a frame handle, shared by the Lua binding and the XML loader.
+pub(crate) fn set_frame_width_direct(model: &mut Model, h: FrameHandle, w: f32) {
+    let input = model.layout_inputs.entry(h).or_default();
+    let changed = input.width.to_bits() != w.to_bits();
+    input.width = w;
+    if changed {
+        // A size write moves no edge and no roster membership.
+        model.touch_layout_frame(h);
+    }
+    model.note_authored_size(h);
+}
+
+/// Direct `SetHeight` on a frame handle, shared by the Lua binding and the XML loader.
+pub(crate) fn set_frame_height_direct(model: &mut Model, h: FrameHandle, ht: f32) {
+    let input = model.layout_inputs.entry(h).or_default();
+    let changed = input.height.to_bits() != ht.to_bits();
+    input.height = ht;
+    if changed {
+        model.touch_layout_frame(h);
+    }
+    model.note_authored_size(h);
+}
+
+/// Direct `SetAllPoints` to a resolved target id, shared by the Lua binding and the XML loader.
+pub(crate) fn set_frame_all_points_direct(model: &mut Model, h: FrameHandle, rel_id: u32) {
+    let pair = [
+        Anchor::new(Point::TopLeft, rel_id, Point::TopLeft, 0.0, 0.0),
+        Anchor::new(Point::BottomRight, rel_id, Point::BottomRight, 0.0, 0.0),
+    ];
+    let input = model.layout_inputs.entry(h).or_default();
+    let same = input.anchors.len() == 2
+        && input
+            .anchors
+            .iter()
+            .zip(&pair)
+            .all(|(a, b)| anchor_bits_eq(a, b));
+    if !same {
+        let old: Vec<u32> = input.anchors.iter().map(|a| a.relative_to).collect();
+        input.anchors.clear();
+        input.anchors.extend_from_slice(&pair);
+        model.touch_layout_retarget_frame(h, &old, &[rel_id, rel_id]);
+    }
+}
+
+/// Direct `SetPoint` on a frame handle once the target id is resolved, shared by the Lua binding
+/// and the XML loader. Returns `false` when the anchor was already bit-identical at the tail.
+pub(crate) fn set_frame_point_direct(
+    model: &mut Model,
+    h: FrameHandle,
+    point: Point,
+    rel_to_id: u32,
+    rel_point: Point,
+    x: f32,
+    y: f32,
+) -> bool {
+    let input = model.layout_inputs.entry(h).or_default();
+    let new = Anchor::new(point, rel_to_id, rel_point, x, y);
+    // A no-op only when the identical anchor is already last and no earlier one has this point,
+    // mirroring the retain and push below; bits compared, as the fingerprint tells -0.0 from 0.0.
+    let same_at_tail = input
+        .anchors
+        .last()
+        .is_some_and(|a| anchor_bits_eq(a, &new))
+        && !input.anchors[..input.anchors.len() - 1]
+            .iter()
+            .any(|a| a.point == point);
+    if same_at_tail {
+        return false;
+    }
+    // Target lists are collected only for a retarget: the value-only change is the per-frame
+    // idiom (a dragged window) and must stay allocation-free.
+    let structural = anchor_retarget_is_structural(&input.anchors, &new);
+    let old_targets: Option<Vec<u32>> =
+        structural.then(|| input.anchors.iter().map(|a| a.relative_to).collect());
+    input.anchors.retain(|a| a.point != point);
+    input.anchors.push(new);
+    match old_targets {
+        None => model.touch_layout_frame(h),
+        Some(old) => {
+            let new_targets: Vec<u32> = model.layout_inputs[&h]
+                .anchors
+                .iter()
+                .map(|a| a.relative_to)
+                .collect();
+            model.touch_layout_retarget_frame(h, &old, &new_targets);
+        }
+    }
+    true
 }
 
 /// `SetPoint` for a frame: the argument ladder is [`super::anchor_args`], shared with regions; this
@@ -463,41 +562,9 @@ fn set_point(lua: &Lua, this: &Table, args: &MultiValue) -> mlua::Result<()> {
     let me = model.frame_id(h);
     let parent = default_parent_id(&mut model, h);
     let rel_to_id = resolve_rel_target(&model, &p.target, &who, "SetPoint", me, parent)?;
-    let (point, rel_point, x, y) = (p.point, p.rel_point, p.x, p.y);
-
-    let input = model.layout_inputs.entry(h).or_default();
-    let new = Anchor::new(point, rel_to_id, rel_point, x, y);
-    // A no-op only when the identical anchor is already last and no earlier one has this point,
-    // mirroring the retain and push below; bits compared, as the fingerprint tells -0.0 from 0.0.
-    let same_at_tail = input
-        .anchors
-        .last()
-        .is_some_and(|a| anchor_bits_eq(a, &new))
-        && !input.anchors[..input.anchors.len() - 1]
-            .iter()
-            .any(|a| a.point == point);
-    if same_at_tail {
+    if !set_frame_point_direct(&mut model, h, p.point, rel_to_id, p.rel_point, p.x, p.y) {
         // The per-frame caller setting what is there: the mutation count stands too.
         model.set_epoch(quiet);
-    } else {
-        // Target lists are collected only for a retarget: the value-only change is the per-frame
-        // idiom (a dragged window) and must stay allocation-free.
-        let structural = anchor_retarget_is_structural(&input.anchors, &new);
-        let old_targets: Option<Vec<u32>> =
-            structural.then(|| input.anchors.iter().map(|a| a.relative_to).collect());
-        input.anchors.retain(|a| a.point != point);
-        input.anchors.push(new);
-        match old_targets {
-            None => model.touch_layout_frame(h),
-            Some(old) => {
-                let new_targets: Vec<u32> = model.layout_inputs[&h]
-                    .anchors
-                    .iter()
-                    .map(|a| a.relative_to)
-                    .collect();
-                model.touch_layout_retarget_frame(h, &old, &new_targets);
-            }
-        }
     }
     Ok(())
 }
@@ -522,7 +589,7 @@ pub(crate) fn anchor_bits_eq(a: &Anchor, b: &Anchor) -> bool {
 }
 
 /// The default `relativeTo`: the parent, or [`SCREEN`] for a top-level frame.
-fn default_parent_id(model: &mut Model, h: FrameHandle) -> u32 {
+pub(crate) fn default_parent_id(model: &mut Model, h: FrameHandle) -> u32 {
     match model.arena.frame(h).and_then(|f| f.parent) {
         Some(p) => model.frame_id(p),
         None => SCREEN,

@@ -492,6 +492,7 @@ version = "0.1.0"
 dependencies = [
  "benilla-app",
  "benilla-buildstamp",
+ "syn",
 ]
 
 [[package]]
@@ -513,12 +514,15 @@ dependencies = [
  "benilla-cinematics",
  "benilla-formats",
  "benilla-horizon",
+ "benilla-movement",
  "benilla-protocol",
  "benilla-srp",
  "benilla-ui",
  "benilla-world",
  "bevy",
  "bevy_egui",
+ "bevy_picking",
+ "bevy_winit",
  "bytemuck",
  "coreaudio-rs 0.13.0",
  "cosmic-text",
@@ -528,6 +532,7 @@ dependencies = [
  "half",
  "image",
  "include_dir",
+ "indexmap",
  "kira",
  "libc",
  "md-5",
@@ -547,7 +552,9 @@ dependencies = [
  "sha1",
  "smithay-clipboard",
  "symphonia",
+ "sysinfo",
  "toml",
+ "ttf-parser",
  "wgpu",
  "wgpu-hal",
  "windows-sys 0.59.0",
@@ -560,6 +567,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "benilla-formats",
+ "benilla-movement",
+ "benilla-wmo",
  "bevy",
  "image",
  "serde",
@@ -628,6 +637,10 @@ version = "0.1.0"
 dependencies = [
  "benilla-bytes",
 ]
+
+[[package]]
+name = "benilla-movement"
+version = "0.1.0"
 
 [[package]]
 name = "benilla-mpq"
@@ -712,8 +725,10 @@ name = "benilla-world"
 version = "0.1.0"
 dependencies = [
  "avian3d",
+ "benilla-adt",
  "benilla-assets",
  "benilla-formats",
+ "benilla-movement",
  "benilla-wmo",
  "bevy",
  "bytemuck",
@@ -722,6 +737,7 @@ dependencies = [
  "objc2-app-kit 0.2.2",
  "objc2-foundation 0.2.2",
  "obvhs",
+ "wgpu",
 ]
 
 [[package]]
@@ -771,8 +787,6 @@ dependencies = [
 [[package]]
 name = "bevy_animation"
 version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be5bf5b285f0d3fab983b4505e62e195e06930a29007ffc95bdabde834e163a2"
 dependencies = [
  "bevy_animation_macros",
  "bevy_app",
@@ -1124,7 +1138,6 @@ dependencies = [
  "bevy_shader",
  "bevy_time",
  "bevy_transform",
- "bevy_ui_render",
  "bevy_utils",
  "bevy_window",
  "bevy_winit",
@@ -1415,8 +1428,6 @@ dependencies = [
  "bevy_text",
  "bevy_time",
  "bevy_transform",
- "bevy_ui",
- "bevy_ui_render",
  "bevy_utils",
  "bevy_window",
  "bevy_winit",
@@ -1425,8 +1436,6 @@ dependencies = [
 [[package]]
 name = "bevy_light"
 version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d9d2ac64390a9baacb3c0fa0f5456ac1553959d5a387874c102a09aab8b92cc"
 dependencies = [
  "bevy_app",
  "bevy_asset",
@@ -1803,7 +1812,6 @@ dependencies = [
  "bevy_image",
  "bevy_math",
  "bevy_mesh",
- "bevy_picking",
  "bevy_reflect",
  "bevy_text",
  "bevy_transform",
@@ -4452,8 +4460,6 @@ dependencies = [
 [[package]]
 name = "mlua-sys"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f1c3a7fc7580227ece249fd90aa2fa3b39eb2b49d3aec5e103b3e85f2c3dfc8"
 dependencies = [
  "cc",
  "cfg-if",

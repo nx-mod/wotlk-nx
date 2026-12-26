@@ -23,8 +23,7 @@ use crate::loading_screen::LoadingScreen;
 use benilla_assets::materials::WowModelMaterial;
 use benilla_world::model_render::MaterialCache;
 use benilla_world::particles::buffer::{
-    begin_effect_frame, EffectBlend, EffectDrawSpec, EffectFog, EffectQuads, EffectVertex,
-    GpuParticle, GpuPool,
+    EffectBlend, EffectDrawSpec, EffectFog, EffectQuads, EffectVertex, GpuParticle, GpuPool,
 };
 
 mod menagerie;
@@ -55,6 +54,11 @@ impl PipeWatch {
     }
 }
 
+/// The dev build's check that every live view class has a warm arm.
+pub(crate) fn census_systems(app: &mut App) {
+    app.add_systems(Last, census_view_classes);
+}
+
 pub(crate) fn plugin(app: &mut App) {
     let shared = Arc::new(PipeShared {
         created: AtomicUsize::new(0),
@@ -65,23 +69,34 @@ pub(crate) fn plugin(app: &mut App) {
     app.init_resource::<WarmPass>();
     app.add_systems(
         Last,
-        (
-            publish_cover,
-            publish_compile_burst,
-            record_warmed_views,
-            census_view_classes,
-        ),
+        (publish_cover, publish_compile_burst, record_warmed_views),
     );
-    // Before Present, so the loading screen reads this frame's gate.
+    // Pipeline warming, no 12340 counterpart, in the render; before Present, so the loading
+    // screen reads this frame's gate.
     app.add_systems(
-        Update,
-        run_warm_pass.before(benilla_world::schedule::WorldStage::Present),
+        PostUpdate,
+        run_warm_pass
+            // After the scene's animate, which writes the drawn parts' shows, and the units' keys;
+            // its own shows ahead of the views' fill, which draws them this frame.
+            .in_set(crate::game_loop::RenderStep::World)
+            .before(benilla_world::scene_draw::ViewFill)
+            .before(benilla_world::schedule::WorldStage::Present)
+            .before(benilla_world::schedule::WorldWork::Render),
     );
     // Both warm writers push into streams cleared at the top of their sets, so they run after.
-    app.add_systems(PostUpdate, warm_effect_lane.after(begin_effect_frame));
+    // Pipeline warming, no 12340 counterpart: the render's effect stream.
     app.add_systems(
-        Update,
-        warm_ui_quad_lane.in_set(crate::ui_pass::UiQuadAppend),
+        PostUpdate,
+        warm_effect_lane
+            .in_set(benilla_world::schedule::WorldWork::Render)
+            .after(run_warm_pass),
+    );
+    app.add_systems(
+        PostUpdate,
+        // No 12340 counterpart: the warm quads append after every drawn one.
+        warm_ui_quad_lane
+            .after(crate::ui_models::compose_tiles)
+            .in_set(crate::ui_pass::UiQuadAppend),
     );
     let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
         return;
@@ -253,7 +268,7 @@ fn describe(desc: &PipelineDescriptor) -> String {
 #[derive(Component)]
 struct WarmRig;
 
-/// Marker on the menagerie's twin booth camera, for [`warm_effect_lane`]; it is also a
+/// Marker on the menagerie's twin booth cameras, for [`warm_effect_lane`]; each is also a
 /// [`WarmRig`].
 #[derive(Component)]
 struct WarmBoothCam;
@@ -305,11 +320,11 @@ impl WarmPass {
 /// apart.
 const WARM_SETTLE_SECS: f32 = 0.25;
 /// Rigs revealed per frame, which bounds the first-sight extract and queue work each frame takes
-/// on; the compiles themselves run on the async-compute pool. A loading frame runs ~50 ms, so the
-/// slice sets how many frames the pass spans (44 for the ~3150 rigs); unpaced, the compile burst
-/// starves the collider builds that share that pool. `$WOW_WARM_SLICE` overrides it; 0 means
-/// unpaced.
-const WARM_REVEAL_PER_FRAME: usize = 72;
+/// on; the compiles themselves run on the async-compute pool. Pacing at 200 rigs/frame spans the
+/// ~3,300 rigs across ~17 frames instead of stalling on VSync-paced tiny batches while still
+/// keeping the loading screen responsive and leaving async-compute headroom for collider builds.
+/// `$WOW_WARM_SLICE` overrides it; 0 means unpaced.
+const WARM_REVEAL_PER_FRAME: usize = 200;
 
 /// The pacing slice actually in force, `$WOW_WARM_SLICE` applied once.
 fn reveal_slice() -> usize {
@@ -398,26 +413,39 @@ fn run_warm_pass(
         warm.last_reveal = now;
         warm.revealed = 0;
         warm.reveal_frames = 0;
-        // The twin booth warms the custom-projection view key real bakes install; the real
-        // booths warm the Perspective one.
+        // The twins warm the custom-projection view keys real bakes and model frames install; the
+        // real booths warm the Perspective ones.
         let warm_booth = crate::portrait::spawn_warm_booth(&mut commands, &mut lanes.images);
-        commands
-            .entity(warm_booth.0)
-            .insert((WarmRig, WarmBoothCam));
-        // The orthographic twin, the projection class the UI model tile atlas draws through.
+        let warm_frame = crate::portrait::spawn_warm_frame(&mut commands, &mut lanes.images);
+        for twin in [warm_booth.0, warm_frame.0] {
+            commands.entity(twin).insert((WarmRig, WarmBoothCam));
+        }
+        // The orthographic twin, the projection class an orthographic UI model tile draws through.
         let warm_ortho = crate::ui_models::spawn_warm_tile_cam(&mut commands, &mut lanes.images);
         commands.entity(warm_ortho.0).insert(WarmRig);
         // The effect lane's stand-in texture, held for the life of the pass.
         warm.effect_tex = Some(lanes.images.add(Image::default()));
+        // One real booth of each view key: a bake's (HDR) and a model frame's (not).
+        let booths: Vec<(Entity, bevy::camera::visibility::RenderLayers, bool)> = [true, false]
+            .into_iter()
+            .filter_map(|hdr| {
+                booth
+                    .iter()
+                    .find(|(_, _, h)| *h == hdr)
+                    .map(|(e, l, h)| (e, l.clone(), h))
+            })
+            .collect();
         // Every camera the menagerie hangs rigs on, for the census.
-        warm.anchors = vec![cam, warm_booth.0, warm_ortho.0];
-        warm.anchors.extend(booth.iter().next().map(|(e, _)| e));
+        warm.anchors = vec![cam, warm_booth.0, warm_frame.0, warm_ortho.0];
+        warm.anchors.extend(booths.iter().map(|(e, _, _)| *e));
         warm.warming_views.clear();
+        let twins = [warm_booth.clone(), warm_frame.clone()];
         let count = spawn_menagerie(
             &mut commands,
             cam,
-            booth.iter().next(),
-            &warm_booth,
+            &booths,
+            &twins,
+            &warm_frame,
             &warm_ortho,
             &mut meshes,
             &mut materials,
@@ -426,6 +454,25 @@ fn run_warm_pass(
             &light.0,
         );
         info!("pipeline warm: menagerie up ({count} variants, {WARM_REVEAL_PER_FRAME}/frame)");
+        // Spawned after the transform pass: every tree the menagerie lands in takes its frames
+        // and poses, and the twin cameras their targets and lenses, for this frame's draw.
+        let (anchors, twins) = (
+            warm.anchors.clone(),
+            [warm_booth.0, warm_frame.0, warm_ortho.0],
+        );
+        commands.queue(move |world: &mut World| {
+            let mut roots = world.query_filtered::<Entity, (With<WarmRig>, Without<ChildOf>)>();
+            let mut roots: Vec<Entity> = roots.iter(world).collect();
+            roots.extend(anchors);
+            roots.sort();
+            roots.dedup();
+            for root in roots {
+                crate::pass_now::place_in(world, root);
+            }
+            for twin in twins {
+                crate::pass_now::refresh_view_in(world, twin);
+            }
+        });
         return;
     };
     if warm.done {
@@ -628,7 +675,7 @@ fn despawn_rigs(commands: &mut Commands, rigs: &Query<(Entity, Option<&ChildOf>)
 
 /// One invisible HUD quad per warm frame, so its batch-mesh pipeline (POSITION + UV_0 + COLOR)
 /// compiles under the cover. The minimap composite's `Rectangle` layout is a rig in [`menagerie`].
-fn warm_ui_quad_lane(warm: Res<WarmPass>, mut quads: ResMut<crate::ui_pass::UiQuads>) {
+pub(crate) fn warm_ui_quad_lane(warm: Res<WarmPass>, mut quads: ResMut<crate::ui_pass::UiQuads>) {
     if warm.spawned_at.is_none() || warm.done {
         return;
     }
@@ -663,6 +710,7 @@ fn warm_effect_lane(
             EffectBlend::Opaque,
             EffectBlend::AlphaKey,
             EffectBlend::Multiply,
+            EffectBlend::Shadow,
             EffectBlend::Mod2x,
             EffectBlend::AlphaDepthWrite,
             EffectBlend::ModAdd,
@@ -701,6 +749,7 @@ fn warm_effect_lane(
                             lighting,
                             anchor: Vec3::ZERO,
                             bias: 0.0,
+                            sort: None,
                             raster_bias,
                             raster_slope,
                             cam_relative: false,
@@ -733,6 +782,7 @@ fn warm_effect_lane(
                         lighting,
                         anchor: Vec3::ZERO,
                         bias: 0.0,
+                        sort: None,
                         raster_bias: 0,
                         raster_slope: 0.0,
                         cam_relative: false,
@@ -764,6 +814,7 @@ fn warm_effect_lane(
                 lighting: benilla_world::particles::buffer::EffectLighting::None,
                 anchor: Vec3::ZERO,
                 bias: 0.0,
+                sort: None,
                 raster_bias: 0,
                 raster_slope: 0.0,
                 cam_relative: false,
@@ -805,11 +856,11 @@ mod census_tests {
     #[test]
     fn the_census_fires_for_an_unwarmed_orthographic_camera() {
         let warm = warm_set_without_an_orthographic_arm();
-        let tile_cam = view_class(Some(&orthographic()), Some(&Msaa::Off), true);
+        let tile_cam = view_class(Some(&orthographic()), Some(&Msaa::Off), false);
         assert!(
             !warm.contains(&tile_cam),
-            "the ui_models tile camera's view key must read as unwarmed against a warm set that \
-             has no orthographic arm — the census must report it"
+            "an orthographic ui_models tile's view key must read as unwarmed against a warm set \
+             that has no orthographic arm — the census must report it"
         );
         assert_eq!(
             tile_cam.samples, 1,

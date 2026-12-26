@@ -10,7 +10,7 @@ use super::region_handle_of;
 
 /// The Texture's rotation (`0x483120`): the corners on a unit radius about `(cx, cy)` from `angle -
 /// π/4`, UL, LL, UR then LR, stored in screen order.
-pub(crate) fn rotation_corners(angle: f32, cx: f32, cy: f32) -> TexCoords {
+pub fn rotation_corners(angle: f32, cx: f32, cy: f32) -> TexCoords {
     let (s, c) = (angle - std::f32::consts::FRAC_PI_4).sin_cos();
     let ul = [s + cx, cy - c];
     let ll = [cx - c, cy - s];
@@ -19,49 +19,239 @@ pub(crate) fn rotation_corners(angle: f32, cx: f32, cy: f32) -> TexCoords {
     TexCoords::Corners([ul, ur, lr, ll])
 }
 
-/// The Texture region's file, for the XML load to tell a newly created texture from a kept one.
-pub(crate) fn texture_path_of(lua: &Lua, this: &Table) -> Option<String> {
-    let rh = region_handle_of(lua, this).ok()?;
-    let model = lua
-        .app_data_ref::<crate::script::ModelCell>()
-        .expect("model app_data");
-    model.region_data.get(&rh).and_then(|d| d.texture.clone())
+/// A region's alpha, 1 when never set: both Texture and FontString keep their alpha in
+/// [`RegionData::vertex_color`] (`0x48c3e0`/`0x48c4c0`, `0x48d030`/`0x48cfc0`), while title
+/// regions expose neither method (`0x49e500` → `0x49ca90`).
+pub(crate) fn region_alpha(model: &crate::script::Model, rh: crate::widget::RegionHandle) -> f32 {
+    model
+        .region_data
+        .get(&rh)
+        .and_then(|d| d.vertex_color)
+        .map_or(1.0, |c| c[3])
 }
 
-/// The XML load's wrap for the file its `SetTexture` just created: the load (`0x485f40`) passes
-/// `horizTile`/`vertTile` and its `<TexCoords>` overhang as the create's per-axis wrap, which the
-/// Lua binding cannot carry.
-pub(crate) fn set_texture_wrap(lua: &Lua, this: &Table, wrap: (bool, bool)) -> mlua::Result<()> {
-    let rh = region_handle_of(lua, this)?;
-    crate::script::model_mut_of(lua)
+/// Writes a region's alpha, clamped to 0..1, into [`RegionData::vertex_color`] keeping its RGB
+/// (white when never set) and leaving a FontString's font-object link intact (`0x48d030`). The
+/// caller marks the paint.
+pub(crate) fn write_region_alpha(
+    model: &mut crate::script::Model,
+    rh: crate::widget::RegionHandle,
+    alpha: f32,
+) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    let d = model.region_data.entry(rh).or_default();
+    let [r, g, b, _] = d.vertex_color.unwrap_or([1.0; 4]);
+    d.vertex_color = Some([r, g, b, alpha]);
+}
+
+/// Direct `Region:SetAlpha` on a region handle, shared by the XML loader.
+pub(crate) fn set_region_alpha_direct(
+    model: &mut crate::script::ModelGuard<'_>,
+    rh: crate::widget::RegionHandle,
+    alpha: f32,
+) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    let set = model.region_data.contains_key(&rh);
+    if set && region_alpha(model, rh) == alpha {
+        return;
+    }
+    let target = crate::order::ZTarget::Region(rh);
+    write_region_alpha(model.paint_mut(&[target]), rh, alpha);
+}
+
+/// Direct `Region:SetVertexColor` on a region handle, shared by the XML loader.
+pub(crate) fn set_region_vertex_color_direct(
+    model: &mut crate::script::ModelGuard<'_>,
+    rh: crate::widget::RegionHandle,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) {
+    let color = Some([r, g, b, a]);
+    if model
+        .region_data
+        .get(&rh)
+        .is_some_and(|d| d.vertex_color == color && d.font_explicit.color)
+    {
+        return;
+    }
+    let target = crate::order::ZTarget::Region(rh);
+    let d = model
+        .paint_mut(&[target])
+        .region_data
+        .entry(rh)
+        .or_default();
+    d.vertex_color = color;
+    d.font_explicit.color = true;
+}
+
+/// Direct `Texture:SetGradient` / `SetGradientAlpha` on a region handle, shared by the XML loader.
+pub(crate) fn set_region_gradient_direct(
+    model: &mut crate::script::Model,
+    rh: crate::widget::RegionHandle,
+    vertical: bool,
+    start: [f32; 4],
+    end: [f32; 4],
+) {
+    let d = model.region_data.entry(rh).or_default();
+    d.gradient = Some(crate::script::Gradient {
+        vertical,
+        start,
+        end,
+    });
+}
+
+/// Direct `Texture:SetTexture(path)` + XML wrap on a region handle (`0x4859e0`); `false` when the
+/// probe refuses the path, leaving the slot untouched.
+pub(crate) fn set_texture_file_direct(
+    lua: &Lua,
+    rh: crate::widget::RegionHandle,
+    path: &str,
+    xml_wrap: (bool, bool),
+) -> bool {
+    if path.is_empty() {
+        let derived = {
+            let mut model = crate::script::model_mut_of(lua);
+            let data = model.region_data.entry(rh).or_default();
+            data.circular = false;
+            data.portrait_unit = None;
+            data.desaturated = false;
+            let derived =
+                !data.anchors.is_empty() && data.size.is_none_or(|(w, h)| w == 0.0 || h == 0.0);
+            data.texture = None;
+            data.fill = None;
+            derived
+        };
+        if derived {
+            crate::script::model_mut_of(lua).touch_layout_region(rh);
+        }
+        return true;
+    }
+    // Same path returns before creating (`0x4859e0`); a refused probe returns 0 before touching any
+    // slot state or notifying layout.
+    {
+        let model = lua
+            .app_data_ref::<crate::script::ModelCell>()
+            .expect("model");
+        if model
+            .region_data
+            .get(&rh)
+            .is_some_and(|d| d.texture.as_deref() == Some(path))
+        {
+            return true;
+        }
+        if !model.texture_probe.as_ref().is_none_or(|probe| probe(path)) {
+            return false;
+        }
+    }
+    let derived = {
+        let mut model = crate::script::model_mut_of(lua);
+        let data = model.region_data.entry(rh).or_default();
+        data.circular = false;
+        data.portrait_unit = None;
+        data.desaturated = false;
+        let derived =
+            !data.anchors.is_empty() && data.size.is_none_or(|(w, h)| w == 0.0 || h == 0.0);
+        data.wrap = xml_wrap;
+        data.texture = Some(path.to_string());
+        data.fill = None;
+        derived
+    };
+    if derived {
+        crate::script::model_mut_of(lua).touch_layout_region(rh);
+    }
+    true
+}
+
+/// Direct `Texture:SetTexture(r, g, b, a)` solid fill on a region handle.
+pub(crate) fn set_texture_color_direct(
+    model: &mut crate::script::Model,
+    rh: crate::widget::RegionHandle,
+    rgba: [f32; 4],
+) {
+    let data = model.region_data.entry(rh).or_default();
+    data.circular = false;
+    data.portrait_unit = None;
+    let derived = !data.anchors.is_empty() && data.size.is_none_or(|(w, h)| w == 0.0 || h == 0.0);
+    data.fill = Some(rgba);
+    data.texture = None;
+    if derived {
+        model.touch_layout_region(rh);
+    }
+}
+
+/// Direct `SetNonBlocking` / `SetHorizTile` / `SetVertTile` on a region handle.
+pub(crate) fn set_texture_non_blocking_direct(
+    model: &mut crate::script::ModelGuard<'_>,
+    rh: crate::widget::RegionHandle,
+    on: bool,
+) {
+    model
+        .paint_mut(&[crate::order::ZTarget::Region(rh)])
         .region_data
         .entry(rh)
         .or_default()
-        .wrap = wrap;
-    Ok(())
+        .non_blocking = on;
+}
+
+pub(crate) fn set_texture_horiz_tile_direct(
+    model: &mut crate::script::ModelGuard<'_>,
+    rh: crate::widget::RegionHandle,
+    on: bool,
+) {
+    model
+        .paint_mut(&[crate::order::ZTarget::Region(rh)])
+        .region_data
+        .entry(rh)
+        .or_default()
+        .tile
+        .0 = on;
+}
+
+pub(crate) fn set_texture_vert_tile_direct(
+    model: &mut crate::script::ModelGuard<'_>,
+    rh: crate::widget::RegionHandle,
+    on: bool,
+) {
+    model
+        .paint_mut(&[crate::order::ZTarget::Region(rh)])
+        .region_data
+        .entry(rh)
+        .or_default()
+        .tile
+        .1 = on;
+}
+
+/// Direct `SetBlendMode` on a region handle.
+pub(crate) fn set_blend_mode_direct(
+    model: &mut crate::script::Model,
+    rh: crate::widget::RegionHandle,
+    mode: &str,
+) {
+    if let Some(blend) = BlendMode::parse(mode) {
+        model.region_data.entry(rh).or_default().blend = blend;
+    }
+}
+
+/// Direct `SetTexCoord(left, right, top, bottom)` on a region handle.
+pub(crate) fn set_tex_coords_rect_direct(
+    model: &mut crate::script::Model,
+    rh: crate::widget::RegionHandle,
+    rect: [f32; 4],
+) {
+    model.region_data.entry(rh).or_default().tex_coords = Some(TexCoords::Rect(rect));
 }
 
 /// Install the paint methods into `m`.
 pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
-    // SetAlpha/GetAlpha: the region's own alpha, not the owner frame's; stock
-    // `CastingBarFrame.lua:133` reads it back to ramp its flash. `RegionData::alpha` has the draw.
+    // SetAlpha/GetAlpha: the region's alpha ([`region_alpha`]), not the owner frame's; stock
+    // `CastingBarFrame.lua:133` reads it back to ramp its flash.
     m.set(
         "SetAlpha",
         lua.create_function(|lua, (this, alpha): (Table, f32)| {
             let rh = region_handle_of(lua, &this)?;
-            let alpha = Some(alpha.clamp(0.0, 1.0));
-            let mut model = crate::script::model_mut_of(lua);
-            if model.region_data.get(&rh).is_some_and(|d| d.alpha == alpha) {
-                return Ok(());
-            }
-            // Paint only: the extract re-reads this region alone.
-            let target = crate::order::ZTarget::Region(rh);
-            model
-                .paint_mut(&[target])
-                .region_data
-                .entry(rh)
-                .or_default()
-                .alpha = alpha;
+            set_region_alpha_direct(&mut crate::script::model_mut_of(lua), rh, alpha);
             Ok(())
         })?,
     )?;
@@ -73,11 +263,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model");
-            Ok(model
-                .region_data
-                .get(&rh)
-                .and_then(|d| d.alpha)
-                .unwrap_or(1.0))
+            Ok(region_alpha(&model, rh))
         })?,
     )?;
 

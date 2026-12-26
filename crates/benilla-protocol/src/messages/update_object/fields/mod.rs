@@ -137,6 +137,13 @@ struct Shadow {
     power: [Option<u32>; 7],
     health: Option<u32>,
     dismounted: bool,
+    /// The mount a dismount kept while passengers ride (`[unit+0xa30]` bit `0x10000000` set, its
+    /// display left in `[unit+0x9c0]`), 0 when the bit is clear.
+    mount_kept: u32,
+    /// The form our own cancel dropped ahead of the server (`[unit+0x9f4]`, `0x721d82`), until the form byte next moves (`0x6da174`).
+    form_suppressed: bool,
+    /// The five-second mana rule deadline in frame ms (`[unit+0xfd4]`, `0x71c390`), 0 when unarmed.
+    mana_regen_interrupt_ms: u32,
 }
 
 /// An object's descriptor length in dwords: the `*_END` of its innermost block, so a Player spans
@@ -412,7 +419,7 @@ impl ObjectFields {
                     );
                     if old != new {
                         changed(index, old, new);
-                        follow_shadow(&mut self.shadow, index, new);
+                        follow_shadow(&mut self.shadow, index, old, new);
                     }
                 }
             }
@@ -424,7 +431,7 @@ impl ObjectFields {
                 let old = self.get_raw(index).unwrap_or(0);
                 if old != value {
                     changed(index, old, value);
-                    follow_shadow(&mut self.shadow, index, value);
+                    follow_shadow(&mut self.shadow, index, old, value);
                 }
                 self.insert(index, value);
             }
@@ -449,16 +456,47 @@ impl ObjectFields {
     /// `SMSG_HEALTH_UPDATE` (`0x716d20`): `UnitHealth` reads `value`, uncapped, until the health
     /// field next moves and its watcher re-seeds the copy (`0x73f35c`). Whether the read moved.
     pub fn set_predicted_health(&mut self, value: u32) -> bool {
-        if self.unit_shown_health() == Some(value) {
+        if self.unit_predicted_health() == Some(value) {
             return false;
         }
         self.shadow.get_or_insert_default().health = Some(value);
         true
     }
 
+    /// Relative predicted-health adjustment (`0x71c260`, called from `0x751187` for environmental
+    /// damage): skips a negative delta when `UNIT_FIELD_FLAGS_2 & 0x100` is set (`0x71c266`-`0x71c27b`),
+    /// otherwise adds `delta` to the live predicted health, clamping a result below 1 to 1
+    /// (`0x71c285`-`0x71c28f`) and otherwise capping at `UNIT_FIELD_MAXHEALTH` (`0x71c299`-`0x71c2a8`).
+    pub fn nudge_predicted_health(&mut self, delta: i32) -> bool {
+        if delta < 0 && self.unit_flags2() & 0x100 != 0 {
+            return false;
+        }
+        let cur = self.unit_predicted_health().unwrap_or(0) as i32;
+        let sum = cur.wrapping_add(delta);
+        let next = if sum < 1 {
+            1u32
+        } else {
+            let max = self.unit_max_health().unwrap_or(0) as i32;
+            sum.min(max) as u32
+        };
+        self.set_predicted_health(next)
+    }
+
     /// The predicted health while one stands.
     fn predicted_health(&self) -> Option<u32> {
         self.shadow.as_deref()?.health
+    }
+
+    /// Arm the five-second mana rule cell (`[unit+0xfd4]`, `0x71c390`) with `frame_ms + 5000`.
+    pub fn set_mana_regen_interrupt(&mut self, until_ms: u32) {
+        self.shadow.get_or_insert_default().mana_regen_interrupt_ms = until_ms;
+    }
+
+    /// The five-second mana rule deadline in frame ms (`[unit+0xfd4]`), 0 when unarmed.
+    pub fn mana_regen_interrupt(&self) -> u32 {
+        self.shadow
+            .as_deref()
+            .map_or(0, |s| s.mana_regen_interrupt_ms)
     }
 
     /// `SMSG_DISMOUNT` (`0x741a40`): the mount reads 0 until its field next moves. Whether it
@@ -471,6 +509,27 @@ impl ObjectFields {
         true
     }
 
+    /// A dismount held while passengers ride (`0x741a7f`, `0x74046f`): `mount`, the unit's own
+    /// copy, stays and the unit reads unmounted until the field moves to another display.
+    pub fn hold_mount(&mut self, mount: u32) {
+        if mount != 0 {
+            self.shadow.get_or_insert_default().mount_kept = mount;
+        }
+    }
+
+    /// The unit's own mount copy (`[unit+0x9c0]`): a held mount, else the field less a dropped one.
+    pub fn unit_mount_copy(&self) -> u32 {
+        match self.shadow.as_deref().map_or(0, |s| s.mount_kept) {
+            0 => self.unit_mount_display_id(),
+            kept => kept,
+        }
+    }
+
+    /// Mounted (`0x51a230`): a mount copy and no held dismount.
+    pub fn unit_is_mounted(&self) -> bool {
+        self.shadow.as_deref().is_none_or(|s| s.mount_kept == 0) && self.unit_mount_display_id() > 0
+    }
+
     /// The predicted power of type `ty` while one stands.
     fn predicted_power(&self, ty: u8) -> Option<u32> {
         self.shadow
@@ -478,6 +537,16 @@ impl ObjectFields {
             .power
             .get(usize::from(ty))
             .copied()?
+    }
+
+    /// The early form cancel (`0x721cf0`): the form reads none until the form byte next moves.
+    pub fn suppress_form(&mut self) {
+        self.shadow.get_or_insert_default().form_suppressed = true;
+    }
+
+    /// Whether an early form cancel stands (`[unit+0x9f4]`).
+    pub fn unit_form_suppressed(&self) -> bool {
+        self.shadow.as_deref().is_some_and(|s| s.form_suppressed)
     }
 
     /// Whether `SMSG_DISMOUNT` dropped the mount the field still names.
@@ -488,7 +557,7 @@ impl ObjectFields {
 
 /// Drop the copy a moved field re-seeds: its power type's for a power or maximum, the new display
 /// type's for `UNIT_FIELD_BYTES_0` (`0x723620`), the dropped mount for the mount field.
-fn follow_shadow(shadow: &mut Option<Box<Shadow>>, index: u16, new: u32) {
+fn follow_shadow(shadow: &mut Option<Box<Shadow>>, index: u16, old: u32, new: u32) {
     let Some(s) = shadow.as_deref_mut() else {
         return;
     };
@@ -501,9 +570,17 @@ fn follow_shadow(shadow: &mut Option<Box<Shadow>>, index: u16, new: u32) {
     }
     if index == FIELD_UNIT_MOUNTDISPLAYID {
         s.dismounted = false;
+        // The change handler is a no-op on the copy it holds, and clears the hold on any other (`0x740450`).
+        if new != s.mount_kept {
+            s.mount_kept = 0;
+        }
     }
     if index == FIELD_UNIT_HEALTH {
         s.health = None;
+    }
+    // The form byte's mirror handler (`0x6e538a`, offset `0x1d3`) clears the early cancel.
+    if index == FIELD_UNIT_BYTES_2 && (old >> 24) != (new >> 24) {
+        s.form_suppressed = false;
     }
 }
 

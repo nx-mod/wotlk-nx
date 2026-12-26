@@ -166,14 +166,29 @@ fn install_from(install_dir: Option<PathBuf>, data: Option<PathBuf>) -> Option<P
     }
 }
 
-/// The install's `Wow.exe`, or `None` when the install root has none: the reference executable the
+/// The install's reference executable, or `None` when the install root has none or only the
+/// running executable under that name (a drop-in binary renamed over the original): the file the
 /// Warden memory checks read, never written and never run.
 pub fn wow_exe() -> Option<PathBuf> {
     let root = wow_install()?;
+    let running = std::env::current_exe().ok();
+    wow_exe_in(&root, running.as_deref())
+}
+
+/// [`wow_exe`] in `root`, with `running` the executable currently executing: that file is never
+/// returned as the reference.
+fn wow_exe_in(root: &Path, running: Option<&Path>) -> Option<PathBuf> {
+    let running = running.and_then(|p| std::fs::canonicalize(p).ok());
+    let is_running = |p: &Path| {
+        matches!(
+            (&running, std::fs::canonicalize(p).ok()),
+            (Some(r), Some(c)) if *r == c
+        )
+    };
     ["Wow.exe", "WoW.exe", "wow.exe"]
         .iter()
         .map(|name| root.join(name))
-        .find(|p| p.is_file())
+        .find(|p| p.is_file() && !is_running(p))
 }
 
 /// Every place [`wow_exe`] looks, for a skip message.
@@ -219,12 +234,26 @@ macro_rules! wow_data_or_skip {
     };
 }
 
-/// A data-gated test's skip, printed; a panic under `BENILLA_REQUIRE_DATA=1`, which the gate sets
-/// where the data is, since libtest hides a passing test's stderr and a lost install reads green.
+/// An install-gated test's skip, printed; a panic under `BENILLA_REQUIRE_DATA=1`, which the gate
+/// sets where the install resolves, since libtest hides a passing test's stderr and a lost install
+/// reads green.
 #[doc(hidden)]
 pub fn skipped(what: &str, looked_in: &[PathBuf]) {
+    skipped_by("BENILLA_REQUIRE_DATA", what, looked_in);
+}
+
+/// A corpus-gated test's skip, as [`skipped`], refused under `BENILLA_REQUIRE_CORPUS=1`, which the
+/// gate sets where the addon corpus resolves: a machine with the install and no corpus still
+/// requires every install-gated test.
+#[doc(hidden)]
+pub fn skipped_corpus(what: &str, looked_in: &[PathBuf]) {
+    skipped_by("BENILLA_REQUIRE_CORPUS", what, looked_in);
+}
+
+fn skipped_by(switch: &str, what: &str, looked_in: &[PathBuf]) {
     skipped_under(
-        std::env::var_os("BENILLA_REQUIRE_DATA").is_some_and(|v| !v.is_empty() && v != "0"),
+        std::env::var_os(switch).is_some_and(|v| !v.is_empty() && v != "0"),
+        switch,
         what,
         looked_in,
     );
@@ -243,18 +272,18 @@ pub fn skipped(what: &str, looked_in: &[PathBuf]) {
 }
 
 /// [`skipped`] with the switch passed in, testable without the process environment.
-fn skipped_under(required: bool, what: &str, looked_in: &[PathBuf]) {
+fn skipped_under(required: bool, switch: &str, what: &str, looked_in: &[PathBuf]) {
     let msg = format!("skipping: {what} — looked in {looked_in:?}");
     assert!(
         !required,
-        "{msg} — and BENILLA_REQUIRE_DATA is set: the gate resolved this data on this machine, \
-         so a skip here is a broken resolver or a missing link, not a missing install"
+        "{msg} — and {switch} is set: the gate resolved this data on this machine, so a skip \
+         here is a broken resolver or a missing link, not missing data"
     );
     eprintln!("{msg}");
 }
 
 /// The third-party addon corpus the UI engine's real-addon tests run against, or `None`:
-/// `$BENILLA_ADDON_CORPUS` (set and empty: none), then `<benilla's checkout>/wow-addons-vanilla`
+/// `$BENILLA_ADDON_CORPUS` (set and empty: none), then `<benilla's checkout>/wow-addons-wotlk`
 /// (`dev` only), a gitignored link beside `WoW`. Never a folder beside the checkout, which depends
 /// on where the checkout sits.
 pub fn addon_corpus() -> Option<PathBuf> {
@@ -279,7 +308,7 @@ fn addon_corpus_candidates_from(override_dir: Option<PathBuf>) -> Vec<PathBuf> {
     // benilla's checkout, dev builds only, whoever the launcher is: the corpus tests are benilla's.
     #[cfg(feature = "dev")]
     if let Some(root) = benilla_checkout() {
-        out.push(root.join("wow-addons-vanilla"));
+        out.push(root.join("wow-addons-wotlk"));
     }
     out
 }
@@ -294,8 +323,8 @@ macro_rules! addon_corpus_or_skip {
         match $crate::addon_corpus() {
             Some(root) => root,
             None => {
-                $crate::skipped(
-                    "no vanilla addon corpus (set $BENILLA_ADDON_CORPUS)",
+                $crate::skipped_corpus(
+                    "no 3.3.5a addon corpus (set $BENILLA_ADDON_CORPUS)",
                     &$crate::addon_corpus_candidates(),
                 );
                 return $ret;
@@ -365,6 +394,29 @@ mod tests {
             "a stale override must fall through to a real install"
         );
 
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// A drop-in binary renamed to the reference executable's file name cannot stand in for the
+    /// reference it replaced: the resolver never returns the running file.
+    #[test]
+    fn the_running_executable_is_never_the_reference_executable() {
+        let tmp = std::env::temp_dir().join(format!("benilla-we-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let wow = tmp.join(concat!("Wow", ".exe"));
+        let drop_in = tmp.join("benilla.exe");
+        std::fs::write(&wow, b"MZ").unwrap();
+        std::fs::write(&drop_in, b"MZ").unwrap();
+        assert_eq!(
+            wow_exe_in(&tmp, Some(&drop_in)),
+            Some(wow.clone()),
+            "the drop-in beside the original reads it"
+        );
+        assert_eq!(
+            wow_exe_in(&tmp, Some(&wow)),
+            None,
+            "a drop-in renamed over the reference must not read itself as the reference"
+        );
         std::fs::remove_dir_all(&tmp).ok();
     }
 
@@ -506,10 +558,7 @@ mod tests {
         let c = addon_corpus_candidates_from(Some(PathBuf::from("/opt/corpus")));
         assert_eq!(
             c,
-            vec![
-                PathBuf::from("/opt/corpus"),
-                root.join("wow-addons-vanilla")
-            ],
+            vec![PathBuf::from("/opt/corpus"), root.join("wow-addons-wotlk")],
             "{c:?}"
         );
         for c in addon_corpus_candidates_from(None) {
@@ -538,12 +587,33 @@ mod tests {
 
     #[test]
     fn a_skip_is_a_skip_where_nothing_requires_the_data() {
-        skipped_under(false, "no WoW install found", &[PathBuf::from("/nowhere")]);
+        skipped_under(
+            false,
+            "BENILLA_REQUIRE_DATA",
+            "no WoW install found",
+            &[PathBuf::from("/nowhere")],
+        );
     }
 
     #[test]
     #[should_panic(expected = "BENILLA_REQUIRE_DATA is set")]
     fn a_skip_is_refused_where_the_gate_says_the_data_is_present() {
-        skipped_under(true, "no WoW install found", &[PathBuf::from("/nowhere")]);
+        skipped_under(
+            true,
+            "BENILLA_REQUIRE_DATA",
+            "no WoW install found",
+            &[PathBuf::from("/nowhere")],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "BENILLA_REQUIRE_CORPUS is set")]
+    fn a_corpus_skip_is_refused_by_its_own_switch() {
+        skipped_under(
+            true,
+            "BENILLA_REQUIRE_CORPUS",
+            "no 3.3.5a addon corpus",
+            &[PathBuf::from("/nowhere")],
+        );
     }
 }

@@ -18,14 +18,14 @@ pub use messages::field;
 pub use messages::{
     AttackSwingError, CharCreateReq, CharEnumItem, Character, CorpseLook, CreateSpline, ItemInfo,
     JumpInfo, MonsterMoveFacing, MoveMode, MoverState, ObjectFields, OwnerFallback, RelayVerb,
-    ServerPacket, SpeedKind, SplineArc, SplineCycle, SplineMode, TransportPose,
+    ServerPacket, SpeedKind, SplineAnimation, SplineArc, SplineCycle, SplineMode, TransportPose,
     CHARACTER_FLAG_GHOST, CHARACTER_FLAG_HIDE_CLOAK, CHARACTER_FLAG_HIDE_HELM,
     CHARACTER_FLAG_RENAME,
 };
 pub use warden::WardenRefused;
 pub use world::{
-    client_uptime_ms, observe_sends, SendObserver, Unparsed, WorldAuthReject, WorldConnectEvent,
-    WorldReader, WorldSession, WorldWriter, WORLD_PORT,
+    client_uptime_ms, observe_receives, observe_sends, ReceiveObserver, SendObserver, Unparsed,
+    WorldAuthReject, WorldConnectEvent, WorldReader, WorldSession, WorldWriter, WORLD_PORT,
 };
 
 use std::net::TcpStream;

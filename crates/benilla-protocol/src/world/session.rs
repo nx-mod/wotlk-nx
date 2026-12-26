@@ -1,3 +1,4 @@
+use crate::messages::move_flags as mf;
 use std::net::{TcpStream, ToSocketAddrs};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -10,7 +11,7 @@ use crate::warden::{SharedWarden, WardenLink};
 use crate::SessionEvent;
 
 use super::cipher::Crypto;
-use super::movement::{client_uptime_ms, movement_info, MOVEMENT_FLAG_FORWARD};
+use super::movement::{client_uptime_ms, movement_info};
 use super::reader::WorldReader;
 use super::writer::WorldWriter;
 use super::{recv_raw, send_packet};
@@ -43,10 +44,12 @@ impl std::error::Error for WorldAuthReject {}
 
 /// The packets the glue acts on that can arrive on the link before the world stream starts: the
 /// server's cache version (sent after the authentication), which the `.wdb` files are checked
-/// against, and the account's account-data times and bytes, the realm split state and the paid
+/// against, the account's tutorial flags, whose handler the reference registers at client start
+/// (`0x404192`), and the account's account-data times and bytes, the realm split state and the paid
 /// character services' results, which the character screen asks for.
-const GLUE_KEPT: [u16; 8] = [
+const GLUE_KEPT: [u16; 9] = [
     opcode::SMSG_CLIENTCACHE_VERSION,
+    opcode::SMSG_TUTORIAL_FLAGS,
     opcode::SMSG_ACCOUNT_DATA_TIMES,
     opcode::SMSG_UPDATE_ACCOUNT_DATA,
     opcode::SMSG_REALM_SPLIT,
@@ -64,7 +67,7 @@ pub struct WorldSession {
     /// The language chat sends speak, the character's faction tongue: vmangos drops chat, even
     /// dot-commands, in a language the character does not know.
     chat_language: u32,
-    /// `SMSG_TUTORIAL_FLAGS` when it lands during the handshake rather than in the world stream.
+    /// `SMSG_TUTORIAL_FLAGS` when it lands before the world stream, for the world entry.
     tutorial_flags: Option<Vec<u8>>,
     /// What the glue acts on that arrived on the link outside the world stream ([`GLUE_KEPT`]),
     /// decoded, for [`Self::take_glue_events`].
@@ -96,6 +99,8 @@ pub(super) struct LinkFacts {
     /// applies it to add-on records that outlive the world session, so every login on the link
     /// reads it.
     addon_info: Option<Vec<u8>>,
+    /// Full `SMSG_ADDON_INFO` records (keys + URLs) for `.pub` / `.url` persistence (`0x5f79a0`).
+    addon_records: Option<Vec<messages::AddonInfoRecord>>,
 }
 
 /// The server seed of `SMSG_AUTH_CHALLENGE`, whose body is `u32 1`, the seed, then 32 bytes of
@@ -260,12 +265,13 @@ impl WorldSession {
         self.link.expansion
     }
 
-    /// The tutorial bank captured during the login handshake, if any.
+    /// The tutorial flags read before the world stream since the last take, if any.
     pub fn take_tutorial_flags(&mut self) -> Option<Vec<u8>> {
         self.tutorial_flags.take()
     }
 
-    /// The [`GLUE_KEPT`] packets read since the last take, in arrival order.
+    /// The [`GLUE_KEPT`] packets read since the last take, in arrival order, but the tutorial flags
+    /// ([`Self::take_tutorial_flags`]).
     pub fn take_glue_events(&mut self) -> Vec<SessionEvent> {
         std::mem::take(&mut self.glue_events)
     }
@@ -276,6 +282,9 @@ impl WorldSession {
             ServerPacket::ClientCacheVersion { version } => {
                 self.glue_events
                     .push(SessionEvent::ClientCacheVersion { version: *version });
+            }
+            ServerPacket::TutorialFlags(flags) => {
+                self.tutorial_flags = Some(flags.bytes.clone());
             }
             ServerPacket::AccountDataTimes(t) => {
                 self.glue_events
@@ -405,10 +414,12 @@ impl WorldSession {
                 .map_err(|e| anyhow!("parsing SMSG_CHAR_ENUM: {e}")),
             // Kept for every login on the link; a body that does not parse is skipped.
             opcode::SMSG_ADDON_INFO => {
-                if let Ok(ServerPacket::AddonInfo { statuses, .. }) =
-                    messages::parse_server(opcode, &body)
+                if let Ok(ServerPacket::AddonInfo {
+                    statuses, records, ..
+                }) = messages::parse_server(opcode, &body)
                 {
                     self.link.addon_info = Some(statuses);
+                    self.link.addon_records = Some(records);
                 }
                 Ok(ServerPacket::Other { opcode })
             }
@@ -437,8 +448,12 @@ impl WorldSession {
         };
         self.keep_glue(&packet);
         // `SMSG_ADDON_INFO` can reach any of the handshake's read loops, so it is caught here.
-        if let ServerPacket::AddonInfo { statuses, .. } = &packet {
+        if let ServerPacket::AddonInfo {
+            statuses, records, ..
+        } = &packet
+        {
             self.link.addon_info = Some(statuses.clone());
+            self.link.addon_records = Some(records.clone());
         }
         Ok(packet)
     }
@@ -459,6 +474,11 @@ impl WorldSession {
     /// real, as vmangos stays silent when it rejects the addon block (`WorldSocket.cpp:447`).
     pub fn addon_info(&self) -> Option<&[u8]> {
         self.link.addon_info.as_deref()
+    }
+
+    /// Full `SMSG_ADDON_INFO` records received on this connection, for `.pub` / `.url` persistence.
+    pub fn addon_records(&self) -> Option<&[messages::AddonInfoRecord]> {
+        self.link.addon_records.as_deref()
     }
 
     /// One `SMSG_WARDEN_DATA` read in place: its scripts kept for the glue, its replies sent now. A
@@ -510,11 +530,6 @@ impl WorldSession {
                 ServerPacket::CharEnum { characters } => {
                     self.link.roster_races = characters.iter().map(|c| (c.guid, c.race)).collect();
                     return Ok(characters);
-                }
-                // Kept for the world entry when the server sends it this early.
-                ServerPacket::TutorialFlags(flags) => {
-                    self.tutorial_flags = Some(flags.bytes);
-                    continue;
                 }
                 // The server interleaves account-data / cache packets here; skip them.
                 _ => continue,
@@ -570,10 +585,7 @@ impl WorldSession {
     pub fn start_forward(&mut self, pos: [f32; 3], orientation: f32) -> Result<()> {
         self.send(
             opcode::MSG_MOVE_START_FORWARD,
-            &messages::movement(
-                self.mover,
-                &movement_info(pos, orientation, MOVEMENT_FLAG_FORWARD),
-            ),
+            &messages::movement(self.mover, &movement_info(pos, orientation, mf::FORWARD)),
         )
     }
 
@@ -581,10 +593,7 @@ impl WorldSession {
     pub fn heartbeat(&mut self, pos: [f32; 3], orientation: f32) -> Result<()> {
         self.send(
             opcode::MSG_MOVE_HEARTBEAT,
-            &messages::movement(
-                self.mover,
-                &movement_info(pos, orientation, MOVEMENT_FLAG_FORWARD),
-            ),
+            &messages::movement(self.mover, &movement_info(pos, orientation, mf::FORWARD)),
         )
     }
 
@@ -592,7 +601,7 @@ impl WorldSession {
     pub fn stop(&mut self, pos: [f32; 3], orientation: f32) -> Result<()> {
         self.send(
             opcode::MSG_MOVE_STOP,
-            &messages::movement(self.mover, &movement_info(pos, orientation, 0)),
+            &messages::movement(self.mover, &movement_info(pos, orientation, mf::NONE)),
         )
     }
 
@@ -608,7 +617,12 @@ impl WorldSession {
     ) -> Result<()> {
         self.send(
             kind.ack_opcode(),
-            &messages::force_speed_ack(guid, counter, &movement_info(pos, orientation, 0), speed),
+            &messages::force_speed_ack(
+                guid,
+                counter,
+                &movement_info(pos, orientation, mf::NONE),
+                speed,
+            ),
         )
     }
 
@@ -621,7 +635,11 @@ impl WorldSession {
     ) -> Result<()> {
         self.send(
             opcode::CMSG_MOVE_SPLINE_DONE,
-            &messages::move_spline_done(self.mover, &movement_info(pos, orientation, 0), spline_id),
+            &messages::move_spline_done(
+                self.mover,
+                &movement_info(pos, orientation, mf::NONE),
+                spline_id,
+            ),
         )
     }
 
@@ -979,7 +997,7 @@ impl WorldSession {
         counter: u32,
         mode: MoveMode,
         apply: bool,
-        flags: u32,
+        flags: crate::messages::MoveFlags,
         pose: ([f32; 3], f32),
     ) -> Result<()> {
         let info = movement_info(pose.0, pose.1, flags);
@@ -1084,7 +1102,6 @@ impl WorldSession {
                 stream: self.stream,
                 encrypter,
                 chat_language: self.chat_language,
-                cast_counter: self.cast_counter,
                 mover: self.mover,
                 warden: self.warden,
             },
@@ -1111,7 +1128,7 @@ impl WorldSession {
             chat_language: writer.chat_language,
             tutorial_flags: None,
             glue_events: Vec::new(),
-            cast_counter: writer.cast_counter,
+            cast_counter: Default::default(),
             mover: writer.mover,
             warden: writer.warden,
         };

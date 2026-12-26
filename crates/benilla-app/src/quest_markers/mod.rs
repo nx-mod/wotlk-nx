@@ -1,7 +1,7 @@
 //! Overhead questgiver markers: the reference's `Interface\Buttons\TalkToMe*` M2s over NPC heads,
 //! gold `!` for a quest available, gold `?` for a turn-in, grey `!` and `?`, and the light-blue
 //! `?`. This module renders them; [`query`] decides when to ask, and the answers land in
-//! [`QuestGiver`].
+//! [`QuestStatuses`].
 //!
 //! - Attach: a child of the unit's body M2 at attachment 18, or 29 (`PlayerNameMounted`) when a
 //!   mount model exists and the body authors it ([`overhead_slot`]). With neither, the marker is
@@ -12,8 +12,8 @@
 //!   `marker+0xfc = marker+0xbc × parentAttachMatrix`, so `1/L` cancels the whole attach basis,
 //!   model scale included. [`bake_seat_scale`] has the reference's race.
 //! - Animation: the marker's own looping bob, anim 0 at the attach point (WoW z 0 to −0.089), anim
-//!   190 raised (+0.517 to +0.427) while the unit has a live overhead name (`unit+0xc7c`), clear of
-//!   the text.
+//!   190 raised (+0.517 to +0.427) while the unit has a live overhead name (`[unit+0xb0]`,
+//!   `0x7e5150`) or holds a nameplate (`[unit+0xc38] != 0`, `0x715560`), clear of the text.
 //!
 //! Every marker M2 is one bone with a three-key translation bob. A seat entity under the unit's
 //! overhead joint carries the `1/L`. The `!` models (a plain bone) animate through the doodad rail
@@ -35,7 +35,7 @@ use benilla_formats::BoneScaleAnim;
 use crate::entities::BoneAttach;
 use crate::nameplates::Nameplates;
 use crate::net::GuidIndex;
-use crate::ui_quest::QuestGiver;
+use crate::ui_quest::QuestStatuses;
 use benilla_assets::m2_url;
 use benilla_assets::WorldAssets;
 use benilla_world::billboard::BillboardCard;
@@ -97,6 +97,8 @@ struct QuestMarkerRoot {
     no_anchor: bool,
     /// The armed bob: raised (anim 190), low (anim 0), or `None`, not yet posed.
     raised: Option<bool>,
+    /// Whether the marker and its seat are drawn; they spawn so.
+    drawn: bool,
 }
 
 /// The attach seat under the unit's overhead joint, at the attachment offset. It carries the
@@ -131,7 +133,7 @@ fn despawn_marker(commands: &mut Commands, roots: &Query<&QuestMarkerRoot>, root
 /// flight master with a live quest marker, invisible in practice.
 fn sync_markers(
     mut commands: Commands,
-    quest: Res<QuestGiver>,
+    quest: Res<QuestStatuses>,
     fm_status: Query<(&crate::net::Guid, &crate::ui_taxi::FlightMasterStatus)>,
     index: Res<GuidIndex>,
     asset_server: Res<AssetServer>,
@@ -203,6 +205,7 @@ fn sync_markers(
                     slot: None,
                     no_anchor: false,
                     raised: None,
+                    drawn: true,
                 },
                 Transform::IDENTITY,
                 Visibility::default(),
@@ -398,12 +401,9 @@ fn build_markers(
 }
 
 /// Swaps each built marker between the low (anim 0) and raised (anim 190) bob, the reference's
-/// selector: raised while the unit's name object (`unit+0xc7c`) is live. The reference arms at
-/// attach and re-arms on the frame the name's shown state flips, never per frame.
-///
-/// Deviation: a live V-plate ([`VPlates`](crate::vplates::VPlates)) raises the marker too, because
-/// the reference's marker sits low behind the plate: it arms anim 0 under a plate, whose name
-/// suppression nulls the `desc+0x8` handle the name test reads.
+/// selector (`0x715560`, vtable `+0xc8`, called at bind `0x72575c` and release `0x725887`,
+/// `0x7350e1`): raised (`0x7155bb`) while the unit's name record (`[unit+0xb0]`) is showing
+/// (`0x7e5150`) or the unit holds a plate (`[unit+0xc38] != 0`, `0x71557f`); otherwise anim 0.
 #[allow(clippy::type_complexity)] // a Bevy system: each param is one resource, the app's convention
 fn pose_markers(
     plates: Res<Nameplates>,
@@ -465,6 +465,34 @@ fn pose_markers(
     }
 }
 
+/// Draws the markers only while the UI is not hidden, a new one included (`0x745e4a`), and moves
+/// them as the flag does (`0x517c03`). The root holds the billboard cards, the seat the rest.
+fn show_markers(
+    mut commands: Commands,
+    world_ui: Res<crate::ui_script::WorldUiShown>,
+    mut roots: Query<(Entity, &mut QuestMarkerRoot)>,
+) {
+    for (root, mut marker) in &mut roots {
+        let Some(seat) = marker.seat else {
+            continue; // nothing built to draw
+        };
+        if marker.drawn == world_ui.0 {
+            continue;
+        }
+        marker.drawn = world_ui.0;
+        let visibility = if world_ui.0 {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        for entity in [root, seat] {
+            if let Ok(mut e) = commands.get_entity(entity) {
+                e.insert(visibility);
+            }
+        }
+    }
+}
+
 /// Bakes each new seat's `1/L` once, as the reference does at attach, skipped at exactly 1.0 (the
 /// reference's identity guard).
 ///
@@ -496,8 +524,9 @@ fn bake_seat_scale(
     }
 }
 
-/// Re-seats every card from its seat's world placement. Runs in PostUpdate after propagation and
-/// before [`benilla_world::billboard::BillboardPlace`], so a card rides the same frame's seat.
+/// Re-seats every card from its seat's world placement. Runs in PostUpdate after propagation, in
+/// the world update ahead of the scene's [`benilla_world::billboard::BillboardPlace`], so a card
+/// rides the same frame's seat.
 fn re_seat_cards(
     seats: Query<&GlobalTransform, With<MarkerSeat>>,
     roots: Query<(&QuestMarkerRoot, &Children)>,
@@ -526,26 +555,36 @@ impl Plugin for QuestMarkersPlugin {
         app.add_systems(
             Update,
             (
-                // Before the press and the unit feed, which read the giver it writes for
+                // In the poll, before the unit feed, which reads the giver it writes for
                 // `"questnpc"`.
                 query_statuses
-                    .before(crate::ui_script::UiPress)
+                    .in_set(crate::game_loop::NetStep::Handlers)
                     .before(crate::ui_unit::UnitFeed),
-                // After the UI's calls land, as the booths: the markers draw what the tick read.
-                sync_markers
-                    .after(crate::ui_quest::read_trivial_tracking)
-                    .after(crate::ui_script::UiDrain),
-                build_markers,
-                pose_markers,
-                bake_seat_scale,
-            )
-                .chain(),
+                // After the UI's calls land, as the booths: the markers draw what the tick read, in
+                // the objects' display (`0x4d4b30` at `0x4faa74`).
+                (
+                    sync_markers,
+                    build_markers,
+                    show_markers,
+                    pose_markers,
+                    bake_seat_scale,
+                )
+                    .chain()
+                    .in_set(crate::game_loop::WorldStep::Objects)
+                    // On the unit's display as its walk left it: its body, rig and pose, the
+                    // marker riding its attach joint as the unit's attached model (`0x745da0`).
+                    .in_set(crate::entities::DisplayReadSet)
+                    .after(crate::blob_shadow::BlobShadowSet),
+            ),
         )
         .add_systems(
             PostUpdate,
+            // The model animate's attachments (`0x82e550` at `0x830956`): the marker on its seat,
+            // ahead of the cards faced off it.
             re_seat_cards
+                .in_set(crate::game_loop::PostPaint::Scene)
                 .after(bevy::transform::TransformSystems::Propagate)
-                .before(benilla_world::billboard::BillboardPlace),
+                .before(benilla_world::schedule::SceneStep::Pose),
         );
     }
 }
@@ -562,6 +601,7 @@ mod tests {
             slot,
             no_anchor: false,
             raised: None,
+            drawn: true,
         }
     }
 
@@ -672,5 +712,30 @@ mod tests {
                 .unwrap()
                 .scaled
         );
+    }
+
+    /// The flag hides a built marker's cards and its seat, and brings them back (`0x745140`).
+    #[test]
+    fn a_hidden_ui_hides_the_markers() {
+        let mut app = App::new();
+        app.init_resource::<crate::ui_script::WorldUiShown>()
+            .add_systems(Update, show_markers);
+        let seat = app.world_mut().spawn(Visibility::default()).id();
+        let marker = app
+            .world_mut()
+            .spawn((root(Some(seat), Some(18)), Visibility::default()))
+            .id();
+        for shown in [true, false, true] {
+            app.world_mut()
+                .resource_mut::<crate::ui_script::WorldUiShown>()
+                .0 = shown;
+            app.update();
+            for entity in [marker, seat] {
+                assert_eq!(
+                    app.world().get::<Visibility>(entity) != Some(&Visibility::Hidden),
+                    shown
+                );
+            }
+        }
     }
 }

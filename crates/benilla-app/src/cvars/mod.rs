@@ -2,7 +2,8 @@
 //! default, latch slot and the change callback handed over at registration). [`Cvars`] holds every
 //! registered row's live value, survives a VM replacement and is what the archives are composed
 //! from; the script VM keeps a mirror for Lua's synchronous `GetCVar`/`SetCVar`
-//! ([`benilla_ui::script::UiScript::seed_cvars`]) whose writes queue back here.
+//! ([`benilla_ui::script::UiScript::seed_cvars`]), whose writes reach here inside their call
+//! ([`set_in_call`]) and which takes this table's own writes before Lua runs again ([`reach_vm`]).
 //!
 //! - [`REGISTERED`] holds only vars something reads, a host knob or a Lua consumer. A row's default
 //!   is the reference's, and [`table::Registered::reference`] says where it stands against it.
@@ -17,8 +18,7 @@
 //!   case-blind) in creation order; a `Config.wtf` name no row claims is written back as read,
 //!   and an addon's `RegisterCVar` row is never archived (flag `0x80`).
 //! - Boot folds `Config.wtf`, then `RunOnce*.wtf` and `realmlist.wtf`, in and fires the observers
-//!   before anything after [`CvarLoad`]; each frame drains the VM's writes in and pushes the
-//!   registry's out. `Config.wtf` is written when something moved, at Enter World, at the UI
+//!   before anything after [`CvarLoad`]. `Config.wtf` is written when something moved, at Enter World, at the UI
 //!   shutdown and at exit (`0x767100`); the scoped files at the UI shutdown.
 //!
 //! Env overrides (`WOW_UI_SCALE`, `WOW_FARCLIP`, …) win for the session and never touch the file
@@ -28,7 +28,6 @@ use std::collections::{HashMap, HashSet};
 
 use bevy::prelude::*;
 
-use crate::ui_script::VmMemo;
 use benilla_ui::script::{SeededCvar, UiScript};
 
 mod camera_tuning;
@@ -53,6 +52,8 @@ pub(crate) struct CvarChanged {
     pub(crate) name: String,
     pub(crate) old: String,
     pub(crate) new: String,
+    /// A script's write, whose callbacks with a host side ran inside its call.
+    pub(crate) from_vm: bool,
 }
 
 impl CvarChanged {
@@ -152,11 +153,15 @@ pub(crate) struct Cvars {
     /// Lowercased names the session owns rather than the player: the env levers, and `gxApi`, the
     /// render backend. Never saved; the file's entry is left as found.
     session_owned: HashSet<String>,
-    /// Accepted moves not yet triggered, flushed by [`sync_cvars`], the boot load, the session-edge
-    /// fold, or a caller of [`Cvars::take_events`].
+    /// Accepted moves not yet triggered, fired inside the call that made them ([`set_in_call`],
+    /// [`after_host_step`]), by [`fire_cvar_changes`], the boot load, the session-edge fold, or a
+    /// caller of [`Cvars::take_events`].
     events: Vec<CvarChanged>,
-    /// Host-side writes the VM's mirror has not seen; cleared by a seed.
+    /// Host-side writes the VM's mirror has not seen, handed to it before Lua runs again
+    /// ([`reach_vm`]); cleared by a seed.
     outbox: Vec<(String, String)>,
+    /// The VMs ([`UiScript::session`]) whose mirror was seeded from this table.
+    seeded: HashSet<u64>,
     /// A value moved since the last `Config.wtf` save (the reference's needs-save flag,
     /// `0xca19f8`).
     dirty: bool,
@@ -172,6 +177,7 @@ impl Default for Cvars {
             session_owned: HashSet::new(),
             events: Vec::new(),
             outbox: Vec::new(),
+            seeded: HashSet::new(),
             dirty: false,
         };
         for r in registered_rows() {
@@ -308,6 +314,7 @@ impl Cvars {
             name: name.clone(),
             old,
             new: value.to_string(),
+            from_vm,
         });
         if !from_vm && !self.rows[i].hidden {
             self.outbox.push((name, value.to_string()));
@@ -371,6 +378,7 @@ impl Cvars {
                 name: row.name.clone(),
                 old,
                 new: staged.clone(),
+                from_vm: false,
             });
             self.outbox.push((row.name.clone(), staged));
             moved += 1;
@@ -462,6 +470,7 @@ impl Cvars {
                 name: row.name.clone(),
                 old,
                 new: value.clone(),
+                from_vm: false,
             });
         }
         self.file = file;
@@ -527,6 +536,7 @@ impl Cvars {
                         name,
                         old,
                         new: value,
+                        from_vm: false,
                     });
                 }
                 None => {
@@ -587,6 +597,8 @@ impl Cvars {
                 },
                 device_default: r.first_run.then(|| r.default.clone()),
                 latched: r.latched,
+                per_account: r.scope == Scope::Account,
+                per_character: r.scope == Scope::Character,
             })
             .collect()
     }
@@ -605,7 +617,7 @@ impl Cvars {
         !self.outbox.is_empty()
     }
 
-    fn take_outbox(&mut self) -> Vec<(String, String)> {
+    pub(crate) fn take_outbox(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.outbox)
     }
 
@@ -658,6 +670,11 @@ impl Cvars {
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct CvarLoad;
 
+/// The per-frame flush of the engine's own writes' callbacks ([`fire_cvar_changes`]); a script's
+/// write is in the table and its callbacks ran inside its call.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct CvarSync;
+
 pub(crate) struct CvarPlugin;
 
 impl Plugin for CvarPlugin {
@@ -669,14 +686,15 @@ impl Plugin for CvarPlugin {
                     .chain()
                     .in_set(CvarLoad),
             )
-            // After the tick, so a `SetCVar` from this frame reaches the registry and its observers
-            // before the frame's drains; `video::drain_restart_gx` runs in `Last`, so the commit
-            // finds the stage. A texture-policy write is published the same frame.
+            // In the layer update (`PaintStep::LayerUpdate`), after the tick: the engine writes made
+            // outside a call fire before the frame's drains. 12340 has no such step: a row's
+            // callback runs inside its set (`0x7668ec`); this flush stands in until each writer
+            // fires its own (#1707). A texture-policy write is published the same frame.
             .add_systems(
                 Update,
-                (sync_cvars, follow_filter_policy)
+                (fire_cvar_changes.in_set(CvarSync), follow_filter_policy)
                     .chain()
-                    .in_set(crate::ui_script::UiDrain),
+                    .in_set(crate::game_loop::LayerDrain::Cvars),
             )
             // Enter World's save (`0x4d9ed8`), in `Last`, after every `Update` writer of the
             // registry.
@@ -760,17 +778,22 @@ fn session_values(world: &World) -> Vec<(&'static str, Option<String>)> {
 
 /// Startup: mark what the session owns, fold `config.toml` in (no file means all defaults) and fire
 /// the observers now, so everything after [`CvarLoad`] finds its knob written. The VM does not
-/// exist yet; [`sync_cvars`] seeds its mirror.
+/// exist yet; [`seed_vm`] seeds its mirror.
 fn load_config(world: &mut World) {
     let session = session_values(world);
     let stored = stored_config();
-    let extra = startup_extras();
+    // A test app leaves the install's realmlist out without blanking `$WOW_DATA` for the tests beside it.
+    #[cfg(test)]
+    let install = !world.contains_resource::<tests::NoInstallRealmlist>();
+    #[cfg(not(test))]
+    let install = true;
+    let extra = startup_extras(install);
     let events = {
         let mut cvars = world.resource_mut::<Cvars>();
         for (name, value) in session {
             cvars.own_for_session(name, value.as_deref());
         }
-        // `gxApi` is the render backend, a fact about the machine that `sync_cvars` pushes live, so
+        // `gxApi` is the render backend, a fact about the machine that `fire_cvar_changes` sets live, so
         // it is never persisted.
         cvars.own_for_session("gxApi", None);
         match stored {
@@ -872,9 +895,9 @@ fn stored_config() -> StoredConfig {
 /// The `SET`s that run after `Config.wtf` at startup: each `WTF\RunOnce*.wtf`, names sorted
 /// case-blind (`0x406740`), then `Data\<locale>\realmlist.wtf` and the root's `realmlist.wtf`
 /// (`0x6b0bf0`).
-fn startup_extras() -> Vec<(String, String)> {
+fn startup_extras(install: bool) -> Vec<(String, String)> {
     let mut files = crate::local_state::run_once_files();
-    if let Some(data) = benilla_formats::wow_data() {
+    if let Some(data) = install.then(benilla_formats::wow_data).flatten() {
         if let Ok(locale) = benilla_formats::data_locale(&data) {
             files.push(data.join(locale).join("realmlist.wtf"));
         }
@@ -899,14 +922,105 @@ pub(crate) fn boot_cvar(name: &str) -> Option<String> {
     }
 }
 
-/// Per frame: seed a new VM's mirror, drain its registrations and writes into the registry, push
-/// the registry's writes into the mirror, and trigger every accepted move.
-pub(crate) fn sync_cvars(
-    (script, _live): (Option<NonSendMut<UiScript>>, crate::ui_script::LendLive),
+/// Seed `script`'s mirror from the table and hand it the device's multisample formats, once per VM:
+/// the file's unclaimed entries first, so an addon's `RegisterCVar` starts at the saved value, then
+/// the rows. A VM born for the stock UI is seeded before its files load, as the options panels read
+/// their CVars in `OnLoad`; any other at its first lend ([`reach_vm`]).
+pub(crate) fn seed_vm(world: &mut World, script: &UiScript) {
+    let formats: Vec<benilla_ui::script::MultisampleFormat> = world
+        .get_resource::<benilla_world::view::MsaaFormats>()
+        .map(|f| {
+            f.formats
+                .iter()
+                .map(
+                    |&(color_bits, depth_bits, samples)| benilla_ui::script::MultisampleFormat {
+                        color_bits,
+                        depth_bits,
+                        samples,
+                    },
+                )
+                .collect()
+        })
+        .unwrap_or_default();
+    let Some(mut cvars) = world.get_resource_mut::<Cvars>() else {
+        script.register_cvars(registered_pairs());
+        return;
+    };
+    let mut handle = script.share();
+    handle.set_cvar_saved_base(cvars.orphans());
+    handle.seed_cvars(cvars.vm_seed());
+    handle.set_multisample_formats(formats);
+    cvars.seeded.insert(script.session());
+    if cvars.has_outbox() {
+        cvars.take_outbox(); // the seed just carried everything
+    }
+}
+
+/// Bring `script`'s mirror up to the table before Lua runs on it ([`crate::ui_script::safe_world`]'s
+/// lend) and after a host step inside a call ([`after_host_step`]): the reference has one table, so
+/// a host write is what the next `GetCVar` answers. A VM not yet seeded is seeded first.
+pub(crate) fn reach_vm(world: &mut World, script: &UiScript) {
+    let Some(cvars) = world.get_resource::<Cvars>() else {
+        return;
+    };
+    if !cvars.seeded.contains(&script.session()) {
+        seed_vm(world, script);
+        return;
+    }
+    if !cvars.has_outbox() {
+        return;
+    }
+    let outbox = world.resource_mut::<Cvars>().take_outbox();
+    let mut handle = script.share();
+    for (name, value) in outbox {
+        handle.set_cvar_host(&name, &value);
+    }
+}
+
+/// The callbacks of the writes a host step made inside a call fire before the call goes on, and
+/// the mirror takes the moved rows, as 12340's set runs its callback in the call (`0x7668c0`): the
+/// view verbs' `cameraView` write (`0x603330` -> `0x6033f6`), an observer's own write.
+pub(crate) fn after_host_step(world: &mut World, lua: &mlua::Lua) {
+    let Some(cvars) = world.get_resource::<Cvars>() else {
+        return;
+    };
+    if cvars.has_events() {
+        let events = world.resource_mut::<Cvars>().take_events();
+        crate::script_calls::in_call_step(world, |w| {
+            for event in events {
+                w.trigger(event);
+            }
+        });
+    }
+    reach_vm(world, &UiScript::in_call(lua));
+}
+
+/// A row the VM's `SetCVar` (or a verb over a CVar) moved, set in the table inside the call
+/// (`0x514cd2` -> `0x7668c0`): the row moves and its callbacks run with the `World` lent, so a later
+/// step of the same call reads it (the sound restart's init, `0x985d43`; `RestartGx`'s commit). A
+/// refused value goes back to the mirror in the call.
+pub(crate) fn set_in_call(world: &mut World, lua: &mlua::Lua, name: &str, value: &str) {
+    let Some(mut cvars) = world.get_resource_mut::<Cvars>() else {
+        return;
+    };
+    cvars.set_from_vm(name, value);
+    after_host_step(world, lua);
+}
+
+/// An addon's `RegisterCVar` row in the table inside the call (`0x50ff39` -> `0x50fea0`).
+pub(crate) fn register_in_call(world: &mut World, name: &str, default: &str) {
+    if let Some(mut cvars) = world.get_resource_mut::<Cvars>() {
+        cvars.learn_addon_row(name, default);
+    }
+}
+
+/// Per frame, with no VM: the live render backend into `gxApi`, and the callbacks of the engine's
+/// own writes made outside a Lua call (the camera's saved distance, the game tip, the minimap
+/// zoom). 12340 runs a row's callback inside its set (`0x7668c0`); these fire here until each
+/// writer fires its own (#1707), and a write inside a call fires in it ([`after_host_step`]).
+pub(crate) fn fire_cvar_changes(
     mut cvars: ResMut<Cvars>,
     adapter: Option<Res<bevy::render::renderer::RenderAdapterInfo>>,
-    msaa_formats: Option<Res<benilla_world::view::MsaaFormats>>,
-    mut seeded: Local<VmMemo<bool>>,
     mut commands: Commands,
 ) {
     // The live render backend; absent headless, where the registered `""` stands.
@@ -916,63 +1030,17 @@ pub(crate) fn sync_cvars(
             cvars.own_for_session("gxApi", Some(backend));
         }
     }
-    let Some(mut script) = script else {
-        // Nothing to mirror into; a later VM is seeded from the table, which carries it all.
-        if cvars.has_outbox() {
-            cvars.take_outbox();
-        }
-        if cvars.has_events() {
-            for event in cvars.take_events() {
-                commands.trigger(event);
+    // With no VM to take them, the mirror's writes keep only the last per row.
+    if cvars.outbox.len() > OUTBOX_KEEP {
+        let mut seen = HashSet::new();
+        let mut kept: Vec<(String, String)> = Vec::new();
+        for (name, value) in cvars.take_outbox().into_iter().rev() {
+            if seen.insert(name.to_ascii_lowercase()) {
+                kept.push((name, value));
             }
         }
-        return;
-    };
-    // The VM's writes before the seed: an addon's `SetCVar` at load is already queued, and seeding
-    // first would overwrite the mirror with the older value. Registrations before writes, since an
-    // addon declares a row and sets it together.
-    let registrations = script.take_cvar_registrations();
-    let changes = script.take_cvar_changes();
-    if !registrations.is_empty() || !changes.is_empty() {
-        for (name, default) in registrations {
-            cvars.learn_addon_row(&name, &default);
-        }
-        for (name, value) in changes {
-            cvars.set_from_vm(&name, &value);
-        }
-    }
-    if seeded.claim(&script) {
-        // The file's unclaimed entries first, so an addon's `RegisterCVar` starts at the saved
-        // value; then the table.
-        script.set_cvar_saved_base(cvars.orphans());
-        script.seed_cvars(cvars.vm_seed());
-        if cvars.has_outbox() {
-            cvars.take_outbox(); // the seed just carried everything
-        }
-        // The Video dropdown's menu: what this device accepts, enumerated by
-        // `view::MsaaSupportPlugin`.
-        script.set_multisample_formats(
-            msaa_formats
-                .as_deref()
-                .map(|f| {
-                    f.formats
-                        .iter()
-                        .map(|&(color_bits, depth_bits, samples)| {
-                            benilla_ui::script::MultisampleFormat {
-                                color_bits,
-                                depth_bits,
-                                samples,
-                            }
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-        );
-    }
-    if cvars.has_outbox() {
-        for (name, value) in cvars.take_outbox() {
-            script.set_cvar_host(&name, &value);
-        }
+        kept.reverse();
+        cvars.outbox = kept;
     }
     if cvars.has_events() {
         for event in cvars.take_events() {
@@ -981,29 +1049,20 @@ pub(crate) fn sync_cvars(
     }
 }
 
+/// How many mirror writes wait before [`fire_cvar_changes`] folds them to the last per row.
+const OUTBOX_KEEP: usize = 256;
+
 /// Fold the dying VM's last writes into the registry. Called from
 /// [`crate::ui_script::end_ui_session`] after the shutdown events (a `PLAYER_LOGOUT` handler may
-/// `SetCVar`, and the reference keeps that write) and before the VM is replaced, so a final-frame
-/// write is not lost to the next VM's seed. The observers fire here.
+/// `SetCVar`, and the reference keeps that write, made in its call) and before the VM is replaced.
+/// The observers fire here.
 pub(crate) fn fold_dying_vm_cvars(world: &mut World) {
     // No registry: a test or stripped world without the plugin.
     if !world.contains_resource::<Cvars>() {
         return;
     }
-    let (registrations, changes) = {
-        let Some(mut script) = world.get_non_send_resource_mut::<UiScript>() else {
-            return;
-        };
-        (script.take_cvar_registrations(), script.take_cvar_changes())
-    };
     let events = {
         let mut cvars = world.resource_mut::<Cvars>();
-        for (name, default) in registrations {
-            cvars.learn_addon_row(&name, &default);
-        }
-        for (name, value) in changes {
-            cvars.set_from_vm(&name, &value);
-        }
         if cvars.has_outbox() {
             cvars.take_outbox(); // the VM this was for is going away
         }
@@ -1109,7 +1168,6 @@ mod tests {
     use crate::nameplates::NameConfig;
     use crate::player::camera::{FollowConfig, FollowStyle, LookConfig, FOLLOW_SPEED_RANGE};
     use crate::player::camera_zoom::ZoomLimit;
-    use crate::portrait::PaneRate;
     use crate::sound::SoundConfig;
     use crate::target::ClickConfig;
     use crate::ui_loot::LootConfig;
@@ -1240,6 +1298,11 @@ mod tests {
         assert_eq!(d["farclip"], benilla_world::view::FARCLIP_DEFAULT);
         assert_eq!(d["nearclip"], benilla_world::view::NEARCLIP_DEFAULT);
         assert_eq!(
+            d["horizonFarclipScale"],
+            ViewDistance::default().horizon_scale,
+            "the registered default and the resource's own must be one number"
+        );
+        assert_eq!(
             d["nearclip"],
             ViewDistance::default().nearclip,
             "the registered default and the resource's own must be one number"
@@ -1357,6 +1420,10 @@ mod tests {
             d["projectedTextures"] != 0.0,
             benilla_world::view::ProjectedTextures::default().0
         );
+        assert_eq!(
+            d["showfootprints"] != 0.0,
+            crate::footfall::FootfallSwitches::default().prints
+        );
         let terrain = benilla_world::terrain_stream::TerrainOptions::default();
         assert_eq!(d["specular"] != 0.0, terrain.specular);
         assert_eq!(d["shadowLevel"] != 0.0, terrain.low_mip);
@@ -1367,13 +1434,13 @@ mod tests {
         assert_eq!(d["ChatBubbles"] != 0.0, bubbles.all);
         assert_eq!(d["ChatBubblesParty"] != 0.0, bubbles.party);
         assert!(bubbles.all && bubbles.party, "the binary's own pair");
+        assert!(d["ObjectSelectionCircle"] != 0.0 && crate::target::SelectionCircle::default().0);
         let zoom = MinimapZoom::default();
         assert_eq!(d["minimapZoom"], f32::from(zoom.outdoor));
         assert_eq!(d["minimapInsideZoom"], f32::from(zoom.inside));
         assert_eq!(zoom.outdoor, benilla_ui::widget::MINIMAP_DEFAULT_ZOOM);
         // `video::tests` welds `VideoConfig::vsync` to the window's boot present mode.
         assert_eq!(d["gxVSync"] != 0.0, VideoConfig::default().vsync);
-        assert_eq!(d["boothHalfRate"] != 0.0, PaneRate::default().half);
         // Every visual golden assumes a 1:1 backdrop.
         assert_eq!(d["renderScale"], 1.0);
     }
@@ -1474,6 +1541,13 @@ mod tests {
         assert_eq!(res::<ViewDistance>(&app).nearclip, 0.33, "its high bound");
         apply(&mut app, "nearclip", "0.3");
         assert_eq!(res::<ViewDistance>(&app).nearclip, 0.3);
+        // `horizonFarclipScale` clamps to the callback's `[3, 6]`.
+        apply(&mut app, "horizonFarclipScale", "1");
+        assert_eq!(res::<ViewDistance>(&app).horizon_scale, 3.0);
+        apply(&mut app, "horizonFarclipScale", "10");
+        assert_eq!(res::<ViewDistance>(&app).horizon_scale, 6.0);
+        apply(&mut app, "horizonFarclipScale", "5");
+        assert_eq!(res::<ViewDistance>(&app).horizon_scale, 5.0);
         // A sample count, clamped to the reference's [1, 16]; 1 is none.
         apply(&mut app, "gxMultisample", "4");
         assert_eq!(res::<MsaaSetting>(&app).samples, 4);
@@ -1591,6 +1665,10 @@ mod tests {
         assert!(!res::<NameConfig>(&app).has(name_bit::PLAYER_PVP_TITLE));
         apply(&mut app, "UnitNameFriendlyGuardianName", "1");
         assert!(res::<NameConfig>(&app).has(name_bit::FRIENDLY_GUARDIAN));
+        apply(&mut app, "unitHighlights", "0");
+        assert!(!res::<crate::target::UnitHighlights>(&app).0);
+        apply(&mut app, "ObjectSelectionCircle", "0");
+        assert!(!res::<crate::target::SelectionCircle>(&app).0);
         apply(&mut app, "ChatBubbles", "0");
         assert!(!res::<BubbleConfig>(&app).all);
         apply(&mut app, "chatbubblesparty", "0");
@@ -1633,6 +1711,10 @@ mod tests {
         assert!(res::<benilla_world::view::ProjectedTextures>(&app).0);
         apply(&mut app, "projectedTextures", "0");
         assert!(!res::<benilla_world::view::ProjectedTextures>(&app).0);
+        apply(&mut app, "showfootprints", "0");
+        assert!(!res::<crate::footfall::FootfallSwitches>(&app).prints);
+        apply(&mut app, "showfootprints", "1");
+        assert!(res::<crate::footfall::FootfallSwitches>(&app).prints);
         apply(&mut app, "componentTextureLevel", "9");
         assert_eq!(res::<crate::video::ComponentTextureLevel>(&app).level, 9);
         apply(&mut app, "componentCompress", "0");
@@ -1719,8 +1801,9 @@ mod tests {
         );
         apply(&mut app, "minimapinsidezoom", "9");
         assert_eq!(res::<MinimapZoom>(&app).inside, MINIMAP_ZOOM_LEVELS - 1);
+        // Unsigned against 5, as `SetZoom` clamps (`0x7f3afb`); 12340's entry copies it raw.
         apply(&mut app, "minimapZoom", "-2");
-        assert_eq!(res::<MinimapZoom>(&app).outdoor, 0);
+        assert_eq!(res::<MinimapZoom>(&app).outdoor, MINIMAP_ZOOM_LEVELS - 1);
         assert_eq!(apply(&mut app, "uiScale", "banana"), SetOutcome::Refused);
         assert_eq!(res::<UiScaleSetting>(&app).ui_scale, 1.0);
         apply(&mut app, "uiScale", "0.75");
@@ -1882,7 +1965,6 @@ mod tests {
         let _f = EnvGuard::unset("WOW_FARCLIP");
         let _d = EnvGuard::unset("WOW_CLUTTER_DENSITY");
         let _h = EnvGuard::set("BENILLA_HOME", tmp.to_str().unwrap());
-        let _w = EnvGuard::set("WOW_DATA", "");
 
         let mut app = cvar_app();
         app.update();
@@ -1918,7 +2000,6 @@ mod tests {
         let _f = EnvGuard::unset("WOW_FARCLIP");
         let _d = EnvGuard::unset("WOW_CLUTTER_DENSITY");
         let _h = EnvGuard::set("BENILLA_HOME", tmp.to_str().unwrap());
-        let _w = EnvGuard::set("WOW_DATA", "");
         crate::local_state::write_atomic(
             &tmp.join("WTF/Config.wtf"),
             "SET Sound_MusicVolume \"0.1\"\n",
@@ -1974,9 +2055,14 @@ mod tests {
 
     /// A client with a real CVar host: every knob resource an observer writes, every observer,
     /// [`CvarPlugin`] and a VM for the mirror.
+    /// Startup reads no `realmlist.wtf` from the install: the machine's own would add its `SET`s.
+    #[derive(Resource)]
+    pub(super) struct NoInstallRealmlist;
+
     fn cvar_app() -> App {
         let mut app = App::new();
         app.add_plugins(bevy::MinimalPlugins)
+            .insert_resource(NoInstallRealmlist)
             .insert_resource(SoundConfig::default())
             .insert_resource(UiScaleCvar(1.0))
             .insert_resource(UiScaleSetting {
@@ -1988,6 +2074,7 @@ mod tests {
                 farclip: benilla_world::view::FARCLIP_DEFAULT,
                 setting: benilla_world::view::FARCLIP_DEFAULT,
                 nearclip: benilla_world::view::NEARCLIP_DEFAULT,
+                horizon_scale: benilla_world::view::HORIZON_SCALE_DEFAULT,
             })
             .insert_resource(MsaaSetting { samples: 1 })
             // Literal: `TexFilterSetting::default()` reads `$WOW_TEXTURE_FILTERING`.
@@ -1997,6 +2084,7 @@ mod tests {
             })
             .init_resource::<benilla_world::terrain_stream::TerrainOptions>()
             .init_resource::<benilla_world::view::ProjectedTextures>()
+            .init_resource::<crate::footfall::FootfallSwitches>()
             .init_resource::<crate::video::ComponentTextureLevel>()
             .init_resource::<crate::ui_gamma::GammaRows>()
             // A real-shaped device menu: `GetCurrentMultisampleFormat` needs rows to find.
@@ -2013,6 +2101,8 @@ mod tests {
             .init_resource::<ClickConfig>()
             .init_resource::<crate::target::AssistAttack>()
             .init_resource::<crate::target::StopAttackOnTargetChange>()
+            .init_resource::<crate::target::UnitHighlights>()
+            .init_resource::<crate::target::SelectionCircle>()
             .init_resource::<LootConfig>()
             .init_resource::<NameConfig>()
             .init_resource::<ClutterConfig>()
@@ -2029,7 +2119,6 @@ mod tests {
             .insert_resource(crate::realmlist::Realmlist::unpinned(
                 crate::realmlist::DEFAULT_REALMLIST,
             ))
-            .init_resource::<PaneRate>()
             .init_resource::<crate::ui_guild::GuildMemberNotify>()
             .init_resource::<crate::ui_trade::BlockTrades>()
             .init_resource::<crate::spell::AutoSelfCast>()
@@ -2040,7 +2129,13 @@ mod tests {
             .init_resource::<crate::fps_limit::FrameCaps>()
             .init_resource::<crate::text_filter::TextFilterSwitches>()
             .init_resource::<crate::game_tip::GameTipSetting>()
-            .add_plugins(CvarPlugin);
+            .add_plugins(CvarPlugin)
+            // The calls a test's chunk made where no `World` was lent, which the fixture recorded,
+            // each through the in-call applier with the `World` lent; its lend seeds the VM.
+            .add_systems(
+                Update,
+                crate::script_calls::apply_recorded_calls.before(CvarSync),
+            );
         for observer in ALL_OBSERVERS {
             observer(&mut app);
         }
@@ -2100,9 +2195,6 @@ mod tests {
             app.add_observer(crate::minimap::on_cvar);
         },
         |app| {
-            app.add_observer(crate::portrait::on_cvar);
-        },
-        |app| {
             app.add_observer(crate::perf::on_cvar);
         },
         |app| {
@@ -2153,7 +2245,6 @@ mod tests {
         let _d = EnvGuard::unset("WOW_CLUTTER_DENSITY");
         let _w = EnvGuard::unset("WOW_CHAR");
         let _h = EnvGuard::set("BENILLA_HOME", tmp.to_str().unwrap());
-        let _w = EnvGuard::set("WOW_DATA", "");
         let roster = || {
             (1..=4)
                 .map(|g| crate::char_select::test_character(g, &format!("Char{g}")))
@@ -2228,19 +2319,13 @@ mod tests {
         app.update();
         assert_eq!(app.world().resource::<MinimapZoom>().outdoor, 5);
         assert_eq!(app.world().resource::<MinimapZoom>().inside, 3);
-        let seed = {
-            let z = app.world().resource::<MinimapZoom>();
-            (z.outdoor, z.inside)
-        };
         {
-            let mut script = app.world_mut().non_send_resource_mut::<UiScript>();
+            let script = app.world_mut().non_send_resource_mut::<UiScript>();
             assert_eq!(script.cvar("minimapZoom").as_deref(), Some("5"));
-            // The widget is born first, then the persisted level is pushed into it: seeding a
-            // widget that does not exist is a no-op.
             script.run(r#"m = CreateFrame("Minimap", "Mini")"#).unwrap();
-            script.set_minimap_zoom(seed.0, seed.1);
-            assert_eq!(script.eval::<u8>("return m:GetZoom()").unwrap(), 5);
-            script.run("m:SetZoom(m:GetZoom() - 2)").unwrap();
+            // No world entry has copied the CVar in yet (`0x7f695f`): the `.data` 3 (`0xaf4e4c`).
+            assert_eq!(script.eval::<u8>("return m:GetZoom()").unwrap(), 3);
+            script.run("m:SetZoom(4) m:SetZoom(3)").unwrap();
         }
         app.update();
         assert_eq!(app.world().resource::<MinimapZoom>().outdoor, 3);
@@ -2452,7 +2537,8 @@ mod tests {
             vec![CvarChanged {
                 name: "gxVSync".into(),
                 old: "1".into(),
-                new: "0".into()
+                new: "0".into(),
+                from_vm: false,
             }]
         );
         assert!(cvars.dirty);
@@ -2617,7 +2703,6 @@ mod tests {
         let _d = EnvGuard::unset("WOW_CLUTTER_DENSITY");
         let _m = EnvGuard::unset("WOW_MSAA");
         let _h = EnvGuard::set("BENILLA_HOME", tmp.to_str().unwrap());
-        let _w = EnvGuard::set("WOW_DATA", "");
         crate::local_state::write_atomic(
             &tmp.join("WTF/Config.wtf"),
             "SET Sound_MusicVolume \"0.1\"\nSET gxMultisample \"4\"\n",

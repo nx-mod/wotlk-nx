@@ -56,7 +56,7 @@ impl NameQueryMiss {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MonsterMoveFacing {
     /// `moveType` 0 or a stop: the unit faces its travel direction.
     None,
@@ -74,6 +74,14 @@ pub enum MonsterMoveFacing {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SplineArc {
     pub vertical_acceleration: f32,
+    pub effect_start_ms: u32,
+}
+
+/// A spline's anim tier change (`SPLINEFLAG_ANIMATION` `0x200000`): the unit takes `tier` once the
+/// path passes `effect_start_ms`, at once when it is 0 (`0x6e9780`, `0x6e9c30`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplineAnimation {
+    pub tier: u8,
     pub effect_start_ms: u32,
 }
 
@@ -146,6 +154,12 @@ pub struct CreatureQueryInfo {
     /// answer for a non-hunter's pet (`0x71b8d0`, `0x71b960`).
     pub health_modifier: f32,
     pub power_modifier: f32,
+    /// The entries a kill also counts for, 0 for none (record `+0x1c`, `0x98d5e1`).
+    pub kill_credits: [u32; 2],
+    /// The quest items it can drop, up to the first 0 (record `+0x40`, `0x98d648`).
+    pub quest_items: [u32; 6],
+    /// `CreatureMovementInfo.dbc` id, the smooth-facing chase rate's row (`0x735f60`); 0 is none.
+    pub movement_id: u32,
 }
 
 /// A decoded server packet; an unmodelled opcode is [`Self::Other`].
@@ -225,6 +239,9 @@ pub enum ServerPacket {
         transport: Option<u64>,
         /// That transport's seat for a vehicle passenger, else `-1`.
         seat: i8,
+        /// Whether a vehicle exit is the unit's own (extra movement flag `0x40`), sent with every
+        /// move (`0x73f590`).
+        exit_voluntary: bool,
         start: Vector3d,
         /// Echoed in `CMSG_MOVE_SPLINE_DONE` when the spline moves our own player.
         spline_id: u32,
@@ -243,15 +260,25 @@ pub enum ServerPacket {
         arc: Option<SplineArc>,
         /// `SPLINEFLAG_ORIENTATION_FIXED` (`0x4000`): the unit keeps its facing along the path.
         facing_fixed: bool,
+        /// `SPLINEFLAG_FALLING` (`0x200`): Z drops by the fall curve from the start, down to the end.
+        falling: bool,
+        /// `SPLINEFLAG_ANIMATION`: the anim tier the unit takes along the path.
+        animation: Option<SplineAnimation>,
         /// `SPLINEFLAG_CYCLIC`: the path loops.
         cycle: Option<SplineCycle>,
+        /// The spline flags as sent; zero for a stop.
+        spline_flags: u32,
+        /// The points after `start` as the reference reads them (`0x73c8e0`): a linear path's
+        /// waypoints, each its packed offset off the start-to-end midpoint, then its end; a
+        /// smooth path's points as sent. Empty for a stop.
+        waypoints: Vec<Vector3d>,
     },
     /// A relayed player `MSG_MOVE_*`: authoritative pose and live `moveFlags`; `transport` is set
     /// while `MOVEFLAG_ON_TRANSPORT`, a pose local to the transport.
     PlayerMove {
         guid: u64,
         opcode: u16,
-        flags: u32,
+        flags: crate::messages::MoveFlags,
         /// The second flags word, raw.
         flags2: u16,
         position: Vector3d,
@@ -264,6 +291,8 @@ pub enum ServerPacket {
         fall_time: u32,
         jump: Option<JumpInfo>,
         transport: Option<TransportPose>,
+        /// The spline elevation, `0.0` unless `SPLINE_ELEVATION` is set.
+        spline_elevation: f32,
     },
     Teleport {
         guid: u64,
@@ -1427,6 +1456,7 @@ pub enum ServerPacket {
     GroupList {
         group_type: u8,
         own_flags: u8,
+        own_assignments: u8,
         /// Our own LFG role bits, as [`GroupMemberEntry::roles`].
         own_roles: u8,
         members: Vec<GroupMemberEntry>,
@@ -1669,7 +1699,9 @@ pub enum ServerPacket {
     MoveSetSpeed {
         guid: u64,
         kind: SpeedKind,
-        flags: u32,
+        flags: crate::messages::MoveFlags,
+        /// The second flags word, raw.
+        flags2: u16,
         position: Vector3d,
         orientation: f32,
         /// Swim pitch (radians, +up), `0.0` unless swimming.
@@ -1680,12 +1712,16 @@ pub enum ServerPacket {
         jump: Option<JumpInfo>,
         /// The rider's pose on its transport while `MOVEFLAG_ON_TRANSPORT` is set.
         transport: Option<TransportPose>,
+        /// The spline elevation, `0.0` unless `SPLINE_ELEVATION` is set.
+        spline_elevation: f32,
         speed: f32,
     },
     /// `MSG_MOVE_SET_COLLISION_HGT`: another unit's collision height, with the speed relays' pose.
     MoveCollisionHeight {
         guid: u64,
-        flags: u32,
+        flags: crate::messages::MoveFlags,
+        /// The second flags word, raw.
+        flags2: u16,
         position: Vector3d,
         orientation: f32,
         pitch: f32,
@@ -1693,6 +1729,8 @@ pub enum ServerPacket {
         fall_time: u32,
         jump: Option<JumpInfo>,
         transport: Option<TransportPose>,
+        /// The spline elevation, `0.0` unless `SPLINE_ELEVATION` is set.
+        spline_elevation: f32,
         height: f32,
     },
     /// `SMSG_MOUNTRESULT` / `SMSG_DISMOUNTRESULT` (by `mount`): a raw `UnitMountResult` (OK = 10)
@@ -1816,6 +1854,8 @@ pub enum ServerPacket {
     AddonInfo {
         /// One status per record, in arrival order.
         statuses: Vec<u8>,
+        /// Full parsed per-addon records (status, optional 256-byte `.pub` key, optional `.url`).
+        records: Vec<crate::messages::AddonInfoRecord>,
         /// The trailing banned list, read whole; nothing applies it.
         banned: Vec<crate::messages::BannedAddon>,
     },

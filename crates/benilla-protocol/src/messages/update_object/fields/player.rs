@@ -35,6 +35,10 @@ impl ObjectFields {
     pub fn item_owner(&self) -> Option<u64> {
         self.get_guid(FIELD_ITEM_OWNER).filter(|&g| g != 0)
     }
+    /// `ITEM_FIELD_CONTAINED`: the bag or player whose slots hold the item.
+    pub fn item_contained(&self) -> Option<u64> {
+        self.get_guid(FIELD_ITEM_CONTAINED).filter(|&g| g != 0)
+    }
     /// `ITEM_FIELD_CREATE_PLAYED_TIME`: the owner's played seconds when a bound item's trade window
     /// opened, read with `ITEM_FIELD_FLAGS & 0x100` (`0x708b40`).
     pub fn item_create_played_time(&self) -> Option<u32> {
@@ -522,6 +526,11 @@ impl ObjectFields {
     pub fn player_drunk_byte(&self) -> Option<u8> {
         self.get_u32(FIELD_PLAYER_BYTES_3).map(|v| (v >> 8) as u8)
     }
+    /// `PLAYER_FAKE_INEBRIATION`, the signed fake drunk level the drunk test and fraction read
+    /// beside the drunk byte (`0x4ffd88`, `0x4f7290`).
+    pub fn player_fake_inebriation(&self) -> i32 {
+        self.get_u32(FIELD_PLAYER_FAKE_INEBRIATION).unwrap_or(0) as i32
+    }
     /// `PLAYER_FLAGS`: the player state flags.
     pub fn player_flags(&self) -> u32 {
         self.get_u32(FIELD_PLAYER_FLAGS).unwrap_or(0)
@@ -541,7 +550,7 @@ impl ObjectFields {
     pub fn is_dead_or_ghost(&self) -> bool {
         self.unit_is_dead() || self.player_is_ghost()
     }
-    /// `PLAYER_FLAGS_HIDE_HELM` (`0x400`, `Player.h:325`), set by `CMSG_TOGGLE_HELM`; public.
+    /// `PLAYER_FLAGS_HIDE_HELM` (`0x400`, `Player.h:325`), set by `CMSG_SHOWING_HELM`; public.
     pub fn player_hides_helm(&self) -> bool {
         self.player_flags() & 0x400 != 0
     }
@@ -682,6 +691,18 @@ impl ObjectFields {
         self.get_u32(FIELD_GAMEOBJECT_BYTES_1)
             .map_or(0, |b| i32::from((b >> 8) as u8))
     }
+    /// `GAMEOBJECT_BYTES_1` byte 2, the art kit: a signed byte, so `0xff` is `-1` and names no
+    /// `GameObjectArtKit` row; absent is 0.
+    pub fn gameobject_art_kit(&self) -> i8 {
+        self.get_u32(FIELD_GAMEOBJECT_BYTES_1)
+            .map_or(0, |b| (b >> 16) as u8 as i8)
+    }
+    /// `GAMEOBJECT_BYTES_1` byte 3, the anim progress: a destructible building's health out of 255
+    /// (`0x61bf80`); absent is 0.
+    pub fn gameobject_anim_progress(&self) -> u8 {
+        self.get_u32(FIELD_GAMEOBJECT_BYTES_1)
+            .map_or(0, |b| (b >> 24) as u8)
+    }
     /// `GAMEOBJECT_FLAGS`: `0x1` in use, `0x4` needs the quest activate bit, `0x10` no interact.
     pub fn gameobject_flags(&self) -> u32 {
         self.get_u32(FIELD_GAMEOBJECT_FLAGS).unwrap_or(0)
@@ -697,15 +718,35 @@ impl ObjectFields {
         self.get_u32(FIELD_GAMEOBJECT_DYNAMIC)
             .map_or(0, field::gameobject_dyn_flags_of)
     }
-    /// `GAMEOBJECT_LEVEL`: a lock with `Skill[0]` 0 asks for `level * 5`.
+    /// `GAMEOBJECT_DYNAMIC`'s high half, how far a transport is through its leg out of 65535
+    /// (`0x7105d0`); absent is 0.
+    pub fn gameobject_path_progress(&self) -> u16 {
+        self.get_u32(FIELD_GAMEOBJECT_DYNAMIC)
+            .map_or(0, |d| (d >> 16) as u16)
+    }
+    /// `GAMEOBJECT_LEVEL`: a lock with `Skill[0]` 0 asks for `level * 5`; on a type-11 transport
+    /// the time of the stop on its path, 0 for a car that loops (`0x710640`).
     pub fn gameobject_level(&self) -> u32 {
         self.get_u32(FIELD_GAMEOBJECT_LEVEL).unwrap_or(0)
+    }
+    /// `GAMEOBJECT_PARENTROTATION` `(x, y, z, w)`: the basis a type-11 transport's path offsets
+    /// and orientation keys turn by (`0x70daa0`, `0x70dc10`); an absent field reads 0.
+    pub fn gameobject_parent_rotation(&self) -> [f32; 4] {
+        std::array::from_fn(|i| {
+            self.get_f32(FIELD_GAMEOBJECT_PARENTROTATION + i as u16)
+                .unwrap_or(0.0)
+        })
     }
 
     /// `OBJECT_FIELD_TYPE & TYPEMASK_CONTAINER`: a bag, whose mask carries the item bit too; the
     /// reference's test in `GetInventoryItemCount` and in `PutItemInBag`.
     pub fn is_container(&self) -> bool {
         self.get_u32(FIELD_OBJECT_TYPE).unwrap_or(0) & 0x4 != 0
+    }
+
+    /// `OBJECT_FIELD_TYPE`, the type mask the object-pointer lookups test.
+    pub fn type_mask(&self) -> u32 {
+        self.get_u32(FIELD_OBJECT_TYPE).unwrap_or(0)
     }
 
     /// `OBJECT_FIELD_TYPE`'s unit bit `0x8`, a player included: the object-pointer type mask 8.

@@ -7,10 +7,10 @@ use benilla_ui::script::UiScript;
 const ME: u64 = 0x7;
 const CREATURE: u64 = 0xF130_000C_1A00_A2B4;
 
-/// [`on_control_flag`] as this fixture registers it.
+/// [`control_flag_half`] as this fixture registers it.
 fn on_control(In(ev): In<SessionEvent>, world: &mut World) {
     assert!(matches!(ev, SessionEvent::ClientControl { .. }));
-    world.run_system_cached_with(on_control_flag, ev).unwrap();
+    world.run_system_cached_with(control_flag_half, ev).unwrap();
 }
 
 fn control(mover: u64, allow_move: bool) -> SessionEvent {
@@ -80,8 +80,8 @@ fn our_own_control_update_writes_the_flag_and_fires_its_edge() {
     assert!(app.world().resource::<ControlFlag>().0);
 }
 
-/// `HasFullControl` refuses while our `PLAYER_FARSIGHT` names a held object (`0x611622`), and
-/// answers again once the field clears, the subject is not held, or an immediate clear ends it.
+/// `HasFullControl` refuses while the far-sight bit is set (`0x611622`), which the toggle sets only
+/// on a held subject (`0x6e28ff`, `0x6e29b5`) and the immediate clear's release clears (`0x6e2a65`).
 #[test]
 fn far_sight_through_a_held_subject_takes_full_control() {
     use benilla_protocol::field::FIELD_PLAYER_FARSIGHT;
@@ -89,8 +89,17 @@ fn far_sight_through_a_held_subject_takes_full_control() {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
         .init_resource::<ControlFlag>()
-        .init_resource::<crate::player::view_subject::FarSightClear>()
+        .init_resource::<crate::auto_combat::CombatModeFlags>()
         .insert_resource(SelfGuid(Some(ME)));
+    // The engage's combat-mode teardown (`0x6e29c9`) runs on the seam.
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    app.insert_resource(crate::net::NetCommands(tx))
+        .init_resource::<crate::spell::QueuedMeleeSpell>()
+        .init_resource::<crate::spell::AutoRepeatActive>()
+        .init_resource::<crate::ui_loot::LootState>()
+        .init_resource::<crate::ui_loot::LootLatch>()
+        .init_resource::<crate::ui_script::live::UiEvents>()
+        .add_message::<crate::creature_anim::SheathRequest>();
     let me = app
         .world_mut()
         .spawn((
@@ -122,32 +131,18 @@ fn far_sight_through_a_held_subject_takes_full_control() {
 
     assert_eq!(ask(&mut app), "1");
     look(&mut app, EYE);
+    crate::far_sight::switch_view(app.world_mut(), true);
     assert_eq!(ask(&mut app), "1", "a subject not held sets no bit");
     app.world_mut()
         .resource_mut::<GuidIndex>()
         .0
         .insert(EYE, eye);
+    crate::far_sight::switch_view(app.world_mut(), true);
     assert_eq!(ask(&mut app), "nil");
-    app.world_mut()
-        .run_system_cached_with(
-            crate::player::view_subject::on_clear_far_sight,
-            SessionEvent::ClearFarSight,
-        )
-        .unwrap();
+    crate::far_sight::release_if_engaged(app.world_mut());
     assert_eq!(ask(&mut app), "1", "the immediate clear ends it");
-    app.world_mut()
-        .run_system_cached_with(
-            crate::player::view_subject::on_far_sight_field,
-            SessionEvent::ObjectValues {
-                guid: ME,
-                fields: benilla_protocol::ObjectFields::from_pairs(&[(FIELD_PLAYER_FARSIGHT, 0)]),
-            },
-        )
-        .unwrap();
-    look(&mut app, 0);
-    assert_eq!(ask(&mut app), "1");
-    look(&mut app, EYE);
-    assert_eq!(ask(&mut app), "nil", "a fresh set looks again");
+    crate::far_sight::switch_view(app.world_mut(), true);
+    assert_eq!(ask(&mut app), "nil", "a fresh engage looks again");
 }
 
 /// Our own create after a control loss gives control back with `PLAYER_CONTROL_GAINED`
@@ -235,6 +230,7 @@ fn a_game_start_regains_control_silently() {
     app.insert_non_send_resource(script);
     let world = app.world_mut();
     world.resource_mut::<ControlFlag>().0 = false;
+    crate::ui_script::initialize_game(world);
     dispatch(
         world,
         vec![
@@ -275,4 +271,58 @@ fn a_game_start_regains_control_silently() {
         .eval("return SEEN")
         .unwrap();
     assert!(seen.is_empty(), "{seen:?}");
+}
+
+/// Losing control (`0x52100c`-`0x521021`) clears the cursor before `PLAYER_CONTROL_LOST` fires,
+/// and control-gated verbs (`0xbcfb8c`) refuse while control is lost.
+#[test]
+fn control_loss_clears_cursor_before_event_and_gates_verbs() {
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .init_resource::<ControlFlag>()
+        .insert_resource(SelfGuid(Some(ME)))
+        .net_handler(SessionEventKind::ClientControl, on_control);
+    let body = benilla_protocol::ObjectFields::from_pairs(&[
+        (benilla_protocol::field::FIELD_OBJECT_TYPE, 0x19),
+        (benilla_protocol::field::FIELD_UNIT_HEALTH, 100),
+    ]);
+    let me = app.world_mut().spawn(ObjectStore(body)).id();
+    app.insert_resource(GuidIndex([(ME, me)].into()));
+    let mut script = UiScript::new().unwrap();
+    script
+        .run(
+            "SEEN = {}
+             local f = CreateFrame('Frame')
+             f:RegisterEvent('PLAYER_CONTROL_LOST')
+             f:SetScript('OnEvent', function(_, e)
+                 local kind = GetCursorInfo()
+                 SEEN[#SEEN + 1] = e .. ' ' .. tostring(kind)
+             end)",
+        )
+        .unwrap();
+    script.set_cursor_for_test(benilla_ui::script::CursorPayload::Money(
+        benilla_ui::script::CursorMoney { copper: 100 },
+    ));
+    app.insert_non_send_resource(script);
+
+    assert_eq!(
+        fired(&mut app, vec![control(ME, false)]),
+        vec!["PLAYER_CONTROL_LOST nil"]
+    );
+
+    // While control is lost, SplitContainerItem / PickupInventoryItem / PickupPetAction /
+    // PutItemInBackpack / PutItemInBag refuse.
+    let gated: (bool, bool, bool, bool, bool) =
+        crate::ui_script::live::with_live_world(app.world_mut(), |s| {
+            s.eval(
+                "return SplitContainerItem(0, 1, 1) == false, \
+                        PickupInventoryItem(1) == false, \
+                        PickupPetAction(1) == false, \
+                        PutItemInBackpack() == nil, \
+                        PutItemInBag(20) == nil",
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(gated, (true, true, true, true, true));
 }

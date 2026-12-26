@@ -15,7 +15,7 @@ use bevy::prelude::*;
 use crate::model_render::{model_material, MaterialCache, ShadeSel};
 use benilla_assets::materials::WowModelMaterial;
 
-use super::{ChildDraw, ParticleEmitter};
+use super::{ChildDraw, GeometryEmitter, ParticleEmitter};
 
 /// Cap on one emitter's instances (the corpus stays under ~25/s × 3 s); the rest don't draw.
 const MAX_INSTANCES: usize = 128;
@@ -26,6 +26,14 @@ pub(super) struct ModelInstance {
     pub(super) meshes: Vec<(Entity, Handle<WowModelMaterial>)>,
 }
 
+/// A geometry draw's place, show and tag, which the model-particle pass writes.
+type DrawParts = (
+    &'static mut Transform,
+    &'static mut GlobalTransform,
+    &'static mut Visibility,
+    &'static mut MeshTag,
+);
+
 /// Grow and place each model-particle emitter's instances; runs after
 /// [`super::sim::simulate_particles`], so they land on this frame's positions.
 pub(super) fn update_model_particles(
@@ -35,16 +43,8 @@ pub(super) fn update_model_particles(
     mut mesh_assets: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<WowModelMaterial>>,
     light: Res<crate::lighting::SharedLightBuffer>,
-    mut emitters: Query<&mut ParticleEmitter>,
-    mut draws: Query<
-        (
-            &mut Transform,
-            &mut GlobalTransform,
-            &mut Visibility,
-            &mut MeshTag,
-        ),
-        With<ChildDraw>,
-    >,
+    mut emitters: Query<&mut ParticleEmitter, With<GeometryEmitter>>,
+    mut draws: Query<DrawParts, (With<ChildDraw>, crate::view::SceneObject)>,
 ) {
     for mut emitter in &mut emitters {
         let Some(geometry) = emitter.geometry.clone() else {
@@ -86,6 +86,7 @@ pub(super) fn update_model_particles(
                         sub.no_depth_test,
                         sub.fog_policy,
                         sub.env_map, // texture_unit_lookup > 2 ⇒ the runtime generates this batch's UVs
+                        sub.geometry.shadow,
                         // Lit like every entity M2.
                         ShadeSel::Lit,
                         0,
@@ -99,6 +100,7 @@ pub(super) fn update_model_particles(
                         &light.0,
                         None, // no animated loop, so no placement key
                         None,
+                        1.0,
                     );
                     // Realized now: the over-life ramp writes it every frame.
                     crate::model_render::lazy::realize(&mut materials, material.id());
@@ -155,11 +157,12 @@ pub(super) fn update_model_particles(
             let (mut rgba, size) = (ol.color, ol.size[0] * p.size_mul[0]);
             // The owning model's render alpha, into the instance's `MeshTag` alpha.
             rgba[3] *= emitter.render_alpha();
+            let quat = emitter.tumble.get(i).map_or(Quat::IDENTITY, |tb| tb.quat);
             let tf = if anchored {
                 Transform {
                     // World mode: through the ride frame (identity off a transport).
                     translation: emitter.ride.to_world(p.pos),
-                    rotation: emitter.ride.rotation() * p.quat,
+                    rotation: emitter.ride.rotation() * quat,
                     scale: Vec3::splat(size * inst_scale),
                 }
             } else {
@@ -167,7 +170,7 @@ pub(super) fn update_model_particles(
                     translation: emitter
                         .placement
                         .transform_point(wow_to_bevy(p.pos.to_array())),
-                    rotation: emitter.placement.rotation * p.quat,
+                    rotation: emitter.placement.rotation * quat,
                     scale: Vec3::splat(size * inst_scale),
                 }
             };

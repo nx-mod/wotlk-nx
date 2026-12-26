@@ -390,35 +390,63 @@ pub(crate) fn add_moved_position_sync(
     );
 }
 
-/// avian's `update_child_collider_position`, writing only a moved pose: avian's rewrites every
-/// body-attached collider each step, which marks it moved and has the next step refit its AABB
-/// (~500 hulls in Dalaran, every tick).
+/// avian's `update_child_collider_position`, visiting only child colliders whose parent body moved
+/// or whose own attachment/local transform changed: avian's rewrites every body-attached collider
+/// each step (~500 static hulls in Dalaran, every tick).
 #[allow(clippy::type_complexity)]
 fn sync_child_collider_poses(
-    mut colliders: bevy::ecs::system::Query<
-        (
-            &ColliderTransform,
-            &mut Position,
-            &mut Rotation,
-            &ColliderOf,
-        ),
-        bevy::ecs::query::Without<RigidBody>,
-    >,
-    bodies: bevy::ecs::system::Query<
-        (&Position, &Rotation),
+    mut colliders: bevy::ecs::system::ParamSet<(
+        bevy::ecs::system::Query<
+            (
+                &ColliderTransform,
+                &mut Position,
+                &mut Rotation,
+                &ColliderOf,
+            ),
+            (
+                bevy::ecs::query::Without<RigidBody>,
+                bevy::ecs::query::Or<(
+                    bevy::ecs::query::Added<ColliderOf>,
+                    bevy::ecs::query::Changed<ColliderTransform>,
+                )>,
+            ),
+        >,
+        bevy::ecs::system::Query<
+            (&ColliderTransform, &mut Position, &mut Rotation),
+            bevy::ecs::query::Without<RigidBody>,
+        >,
+    )>,
+    all_bodies: bevy::ecs::system::Query<(&Position, &Rotation), bevy::ecs::query::With<RigidBody>>,
+    moved_bodies: bevy::ecs::system::Query<
+        (&Position, &Rotation, &avian3d::prelude::RigidBodyColliders),
         (
             bevy::ecs::query::With<RigidBody>,
-            bevy::ecs::query::With<bevy::prelude::Children>,
+            bevy::ecs::query::Or<(
+                bevy::ecs::query::Changed<Position>,
+                bevy::ecs::query::Changed<Rotation>,
+            )>,
         ),
     >,
 ) {
     use bevy::ecs::change_detection::DetectChangesMut;
-    for (local, mut position, mut rotation, of) in &mut colliders {
-        let Ok((body_pos, body_rot)) = bodies.get(of.body) else {
+    for (local, mut position, mut rotation, of) in &mut colliders.p0() {
+        let Ok((body_pos, body_rot)) = all_bodies.get(of.body) else {
             continue;
         };
         position.set_if_neq(Position(body_pos.0 + body_rot * local.translation));
         rotation.set_if_neq((body_rot.0 * local.rotation.0).normalize().into());
+    }
+    if moved_bodies.is_empty() {
+        return;
+    }
+    let mut child_query = colliders.p1();
+    for (body_pos, body_rot, attached) in &moved_bodies {
+        for &child in attached.iter() {
+            if let Ok((local, mut position, mut rotation)) = child_query.get_mut(child) {
+                position.set_if_neq(Position(body_pos.0 + body_rot * local.translation));
+                rotation.set_if_neq((body_rot.0 * local.rotation.0).normalize().into());
+            }
+        }
     }
 }
 
@@ -491,6 +519,9 @@ pub fn refit_changed_collider_aabbs<F: bevy::ecs::query::QueryFilter + 'static>(
             moved.push((*key, obvhs::aabb::Aabb::from(enlarged.get())));
         }
     }
+    if moved.is_empty() {
+        return;
+    }
     for tree_type in ColliderTreeType::ALL {
         let tree = trees.tree_for_type_mut(tree_type);
         tree.bvh.init_primitives_to_nodes_if_uninit();
@@ -534,6 +565,66 @@ pub(crate) fn use_change_aware_aabb_refit(app: &mut bevy::app::App) {
             .in_set(avian3d::collider_tree::ColliderTreeSystems::UpdateAabbs)
             .ambiguous_with_all(),
     );
+}
+
+/// Drop avian's collider mass update from `schedule`: nothing reads a mass with
+/// `MassPropertyPlugin` off, and the system the collider backend still adds walks every triangle
+/// of each trimesh attached that step, which avian's insert hook has just done. Call after
+/// `PhysicsPlugins`.
+pub(crate) fn drop_collider_mass_update(
+    app: &mut bevy::app::App,
+    schedule: impl bevy::ecs::schedule::ScheduleLabel,
+) {
+    let _ = app.remove_systems_in_set(
+        schedule,
+        avian3d::dynamics::rigid_body::mass_properties::MassPropertySystems::UpdateColliderMassProperties,
+        bevy::ecs::schedule::ScheduleCleanupPolicy::RemoveSystemsOnly,
+    );
+}
+
+/// With the update dropped a collider keeps the mass its insert computed: a density written later,
+/// which only the update answers, moves nothing.
+#[cfg(test)]
+mod collider_mass_update {
+    use super::*;
+    use bevy::prelude::*;
+
+    fn mass_after_a_density_write(drop: bool) -> (f32, f32) {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::transform::TransformPlugin,
+            bevy::asset::AssetPlugin::default(),
+            bevy::scene::ScenePlugin,
+            PhysicsPlugins::new(bevy::app::PostUpdate),
+        ));
+        if drop {
+            drop_collider_mass_update(&mut app, bevy::app::PostUpdate);
+        }
+        app.init_asset::<Mesh>();
+        app.finish();
+        app.cleanup();
+        let e = app
+            .world_mut()
+            .spawn((RigidBody::Static, Collider::sphere(0.5)))
+            .id();
+        app.update();
+        let before = app.world().get::<ColliderMassProperties>(e).unwrap().mass;
+        app.world_mut().get_mut::<ColliderDensity>(e).unwrap().0 = 2.0;
+        app.update();
+        let after = app.world().get::<ColliderMassProperties>(e).unwrap().mass;
+        (before, after)
+    }
+
+    #[test]
+    fn a_dropped_update_leaves_the_insert_hooks_mass() {
+        let (before, after) = mass_after_a_density_write(true);
+        assert!(before > 0.0, "the insert hook computed a mass");
+        assert_eq!(before, after, "no system answered the density");
+        // The control: avian's own update doubles it, so the write is one it answers.
+        let (before, after) = mass_after_a_density_write(false);
+        assert!((after - 2.0 * before).abs() < 1e-4, "{before} -> {after}");
+    }
 }
 
 /// The filtered sync places a spawned collider, follows a moved one, and seats a collider attached

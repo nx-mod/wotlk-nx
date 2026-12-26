@@ -62,8 +62,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "GetBattlefieldPosition",
         lua.create_function(|lua, index: Value| {
             let index = number_arg(lua, index, "Usage: GetBattlefieldPosition(index)")?;
-            let Some(row) =
-                index0(index).and_then(|i| read(|l| l.battlefield_position(i)).flatten())
+            let Some(row) = index0(index)
+                .and_then(|i| super::write_live(|l| l.battlefield_position(i)).flatten())
             else {
                 return three(lua, (0.0, 0.0), None);
             };
@@ -171,7 +171,7 @@ mod tests {
         fn battlefield_position_count(&self) -> usize {
             self.rows.len()
         }
-        fn battlefield_position(&self, index: usize) -> Option<BattlefieldPositionLive> {
+        fn battlefield_position(&mut self, index: usize) -> Option<BattlefieldPositionLive> {
             self.rows.get(index).cloned()
         }
         fn battlefield_flag_count(&self) -> usize {
@@ -222,8 +222,8 @@ mod tests {
             0
         );
         assert_eq!(s.arity("GetBattlefieldPosition(1)").unwrap(), 3);
-        let view = view();
-        s.with_live(&view, |s| {
+        let mut view = view();
+        s.with_live(&mut view, |s| {
             assert_eq!(
                 s.eval::<i64>("return GetNumBattlefieldPositions()")
                     .unwrap(),
@@ -299,11 +299,11 @@ mod tests {
         let mut s = UiScript::new().unwrap();
         s.set_arena_unit_guids([1, 2, 0, 0, 0], [0; 5], 2);
         assert_eq!(s.eval::<i64>("return GetNumArenaOpponents()").unwrap(), 0);
-        let view = View {
+        let mut view = View {
             arena: 3,
             ..Default::default()
         };
-        s.with_live(&view, |s| {
+        s.with_live(&mut view, |s| {
             assert_eq!(s.eval::<i64>("return GetNumArenaOpponents()").unwrap(), 3);
         });
     }

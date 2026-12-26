@@ -1,7 +1,7 @@
 //! A unit's creature type as the reference resolves it, which the spell bind's creature-type gate
 //! and the tracking dots read: the shapeshift form's type when above 0 (`SpellShapeshiftForm.dbc`
-//! column 12), else the cached creature template's (`[unit+0xb30] + 0x18`), else the race's
-//! (`ChrRaces.dbc` column 9). 0 is a unit with no type, which a creature-type-limited spell
+//! column 12), else the cached creature template's (`[unit+0x964] + 0x10`, `0x71f34c`), else the
+//! race's (`ChrRaces.dbc` column 9). 0 is a unit with no type, which a creature-type-limited spell
 //! refuses.
 
 use std::collections::HashMap;
@@ -220,7 +220,7 @@ mod tests {
             forms: Some(&forms),
         };
         let word = |store: &ObjectStore| {
-            crate::ui_unit::snapshot(store, 0, None, 0, None, sources).creature_type_name
+            crate::ui_unit::snapshot(store, 0, None, 0, false, None, sources).creature_type_name
         };
         assert_eq!(word(&store(0, 1, 1)).as_deref(), Some("Beast"), "cat form");
         assert_eq!(

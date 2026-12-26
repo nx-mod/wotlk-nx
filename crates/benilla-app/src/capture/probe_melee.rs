@@ -16,7 +16,8 @@ pub(crate) struct ProbeMeleePlugin;
 
 impl Plugin for ProbeMeleePlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, melee_probe);
+        crate::target::attack_probe_systems(app);
+        app.add_systems(Update, melee_probe.in_set(crate::game_loop::Probe::Act));
     }
 }
 

@@ -278,6 +278,7 @@ fn group_list_party_two_members_master_loot() {
         ServerPacket::GroupList {
             group_type,
             own_flags,
+            own_assignments,
             own_roles,
             members,
             leader,
@@ -311,7 +312,7 @@ fn group_list_party_two_members_master_loot() {
                     dynamic: 0,
                 })
             );
-            assert_eq!(*own_flags, 0x00);
+            assert_eq!((*own_flags, *own_assignments), (0, 0));
             assert_eq!(*own_roles, 0);
             assert_eq!(
                 members,
@@ -364,7 +365,7 @@ fn group_list_party_two_members_master_loot() {
 /// round-robin loot.
 #[test]
 fn group_list_raid_with_assistant_flag() {
-    let mut body = vec![0x02 | 0x04 | 0x08, 2, 0, 0x04]; // raid, LFG restricted, LFG; healer
+    let mut body = vec![0x02 | 0x04 | 0x08, 2, 0x85, 0x04]; // raid, LFG restricted, LFG; healer
     body.push(0); // LFG status
     body.extend_from_slice(&261u32.to_le_bytes()); // LFG slot
     body.extend_from_slice(&0x1f50_0000_0000_0001u64.to_le_bytes()); // group guid
@@ -387,6 +388,7 @@ fn group_list_raid_with_assistant_flag() {
         ServerPacket::GroupList {
             group_type,
             own_flags,
+            own_assignments,
             own_roles,
             members,
             leader,
@@ -412,7 +414,7 @@ fn group_list_raid_with_assistant_flag() {
                     dynamic: 2,
                 })
             );
-            assert_eq!(*own_flags, 0x02);
+            assert_eq!((*own_flags, *own_assignments), (0x92, 0x85));
             assert_eq!(*own_roles, 0x04, "the header's role bits are ours");
             assert_eq!(
                 members,
@@ -567,6 +569,7 @@ fn party_member_stats_delta_status_through_zone() {
                 **info,
                 PartyMemberStatsInfo {
                     status: Some(member_status::ONLINE.into()),
+                    status_bit_20: Some(false),
                     cur_hp: Some(100_000),
                     max_hp: Some(150_000),
                     power_type: Some(0),
@@ -588,6 +591,33 @@ fn party_member_stats_delta_status_through_zone() {
         }] => assert_eq!(info.level, Some(80)),
         other => panic!("party member stats delta decode: {other:?}"),
     }
+}
+
+/// The mask's high bit is no field: it sets the record's status bit `0x20` (`0x6cfad2`).
+#[test]
+fn party_member_stats_mask_high_bit_sets_the_status_20_bit() {
+    let body = hx(concat!(
+        "012a",     // packed guid 0x2A
+        "01000080", // mask: STATUS | 0x80000000
+        "0100",     // status: ONLINE
+    ));
+    let p = parse_stats(opcode::SMSG_PARTY_MEMBER_STATS, &body);
+    let ServerPacket::PartyMemberStats { info, .. } = &p else {
+        panic!("expected PartyMemberStats, got {}", p.name());
+    };
+    assert_eq!(info.status, Some(member_status::ONLINE.into()));
+    assert_eq!(info.status_bit_20, Some(true));
+
+    let body = hx(concat!(
+        "012a",     // packed guid 0x2A
+        "01000000", // mask: STATUS
+        "0100",     // status: ONLINE
+    ));
+    let p = parse_stats(opcode::SMSG_PARTY_MEMBER_STATS, &body);
+    let ServerPacket::PartyMemberStats { info, .. } = &p else {
+        panic!("expected PartyMemberStats, got {}", p.name());
+    };
+    assert_eq!(info.status_bit_20, Some(false));
 }
 
 /// `SMSG_PARTY_MEMBER_STATS_FULL` with position, auras, the whole pet block and the vehicle seat:

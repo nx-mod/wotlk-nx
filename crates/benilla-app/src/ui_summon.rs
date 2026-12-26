@@ -20,16 +20,14 @@
 //! so no stale or zero guid reaches the server. The reference never clears the guid or zone, only
 //! the deadline, so its answers send whatever is left.
 
-use benilla_ui::script::UiScript;
 use bevy::prelude::*;
 
 use crate::area::AreaTableRes;
 use crate::net::{ClientCommand, GuidIndex, NetCommands, ObjectStore, SelfGuid};
 use crate::ui_script::live::UiEvents;
-use crate::ui_script::UiDrain;
 
 /// The latched question, the reference's four globals: written by [`net::request`], read by the
-/// getters through [`SummonView`] and by [`drain_summon`].
+/// getters through [`SummonView`] and by [`answer`].
 #[derive(Resource, Default)]
 pub(crate) struct SummonState {
     /// Echoed by the answers; 0 when nothing has asked this session.
@@ -62,11 +60,12 @@ impl SummonState {
         (self.summoner != 0).then_some(self.summoner)
     }
 
-    /// Ms left, clamped at zero; the binding truncates to seconds.
+    /// Ms left, clamped at zero; the binding truncates to seconds. Both stamps are whole ms before the subtraction, as the deadline and the clock are (`0x5164c8`), so the frame that latched reads the packet's delay exactly.
     fn time_left_ms(&self, now: f64) -> u32 {
-        self.expires_at.map_or(0.0, |at| {
-            ((at - now).max(0.0) * 1000.0).min(f64::from(u32::MAX))
-        }) as u32
+        let ms = |secs: f64| (secs * 1000.0).round() as i64;
+        self.expires_at.map_or(0, |at| {
+            (ms(at) - ms(now)).clamp(0, i64::from(u32::MAX)) as u32
+        })
     }
 }
 
@@ -130,44 +129,53 @@ fn may_accept(player: Option<&ObjectStore>) -> bool {
     player.is_some_and(|p| !p.0.is_dead_or_ghost() && p.0.unit_flags() & REFUSING == 0)
 }
 
-/// Turn each answer into `CMSG_SUMMON_RESPONSE`, gated on a latched summoner, never the deadline:
-/// an Accept also on [`may_accept`], a Cancel on nothing more (`0x51b110`).
-fn drain_summon(
-    (script, _live): (Option<NonSendMut<UiScript>>, crate::ui_script::LendLive),
-    summon: Res<SummonState>,
-    commands: Res<NetCommands>,
-    self_guid: Res<SelfGuid>,
-    index: Res<GuidIndex>,
-    stores: Query<&ObjectStore>,
-) {
-    let Some(mut script) = script else {
-        return;
-    };
-    let answers = script.take_summon_answers();
-    if answers.is_empty() {
-        return;
-    }
-    let Some(summoner) = summon.pending() else {
+/// One answer's `CMSG_SUMMON_RESPONSE` inside its call (`0x51b0f1`, `0x51b17a`), gated on a latched summoner, never the deadline: an Accept also on [`may_accept`], a Cancel on nothing more (`0x51b110`).
+pub(crate) fn answer(world: &mut World, agree: bool) {
+    let Some(summoner) = world
+        .get_resource::<SummonState>()
+        .and_then(SummonState::pending)
+    else {
         debug!("ui_summon: a summon answer with nothing latched — nothing to answer with");
         return;
     };
-    let player = self_guid
-        .0
-        .and_then(|g| index.0.get(&g))
-        .and_then(|e| stores.get(*e).ok());
-    for agree in answers {
-        if agree && !may_accept(player) {
-            continue;
-        }
-        if benilla_assets::trace::enabled_for("summon") {
-            benilla_assets::trace::line(
-                "summon",
-                &format!("SEND CMSG_SUMMON_RESPONSE summoner={summoner:#x} agree={agree}"),
-            );
-        }
-        let _ = commands
+    // Our player by the active player's guid through the object lookup (`0x4d3790`, `0x4d4db0`).
+    let player = world
+        .get_resource::<SelfGuid>()
+        .and_then(|g| g.0)
+        .and_then(|g| world.get_resource::<GuidIndex>()?.0.get(&g).copied())
+        .and_then(|e| world.get::<ObjectStore>(e));
+    if agree && !may_accept(player) {
+        return;
+    }
+    if benilla_assets::trace::enabled_for("summon") {
+        benilla_assets::trace::line(
+            "summon",
+            &format!("SEND CMSG_SUMMON_RESPONSE summoner={summoner:#x} agree={agree}"),
+        );
+    }
+    if let Some(net) = world.get_resource::<NetCommands>() {
+        let _ = net
             .0
             .send(ClientCommand::SummonResponse { summoner, agree });
+    }
+}
+
+/// The summoner's name callback on its record: the getter's next read finds it.
+pub(crate) fn name_callback(world: &mut World, guid: u64, found: bool) {
+    if !found {
+        return;
+    }
+    let Some(name) = world
+        .get_resource::<crate::names::NameCache>()
+        .and_then(|n| n.peek(guid))
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    if let Some(mut summon) = world.get_resource_mut::<SummonState>() {
+        if summon.pending() == Some(guid) {
+            summon.name = name;
+        }
     }
 }
 
@@ -185,23 +193,20 @@ pub(crate) mod net {
     pub(super) fn register(app: &mut App) {
         app.net_handler(SessionEventKind::SummonRequest, on_request)
             .net_handler(SessionEventKind::SummonCancel, on_cancel)
-            .net_handler(SessionEventKind::PlayerName, on_summoner_name)
             .net_handler(SessionEventKind::Disconnected, on_session_end);
-    }
-
-    /// The summoner's name landing in the cache: the getter's next read finds it.
-    fn on_summoner_name(In(ev): In<SessionEvent>, mut summon: ResMut<SummonState>) {
-        if let SessionEvent::PlayerName { guid, name, .. } = ev {
-            if summon.pending() == Some(guid) {
-                summon.name = name;
-            }
-        }
     }
 
     /// The latch dies with the session (the module's deviation); a `/reload` keeps the summoner
     /// and zone and zeroes the deadline (`0x52aa20`), so the time left reads 0.
-    fn on_session_end(In(_): In<SessionEvent>, mut summon: ResMut<SummonState>) {
+    fn on_session_end(
+        In(_): In<SessionEvent>,
+        mut summon: ResMut<SummonState>,
+        mut name_waits: Option<ResMut<crate::names::NameWaits>>,
+    ) {
         *summon = SummonState::default();
+        if let Some(waits) = name_waits.as_deref_mut() {
+            waits.cancel(|w| w == crate::names::NameWait::Summon);
+        }
     }
 
     /// The reference's dead test over the self object, not `unit_reads_dead`.
@@ -215,6 +220,7 @@ pub(crate) mod net {
         commands: Res<NetCommands>,
         mut ui: ResMut<UiEvents>,
         names: Res<crate::names::NameCache>,
+        mut name_waits: Option<ResMut<crate::names::NameWaits>>,
         areas: Option<Res<crate::area::AreaTableRes>>,
     ) {
         if let SessionEvent::SummonRequest {
@@ -245,13 +251,19 @@ pub(crate) mod net {
                 }
                 // The latch's bare signal (`0x513c21`); a cache miss asks for the name.
                 Some(false) => {
-                    summon.name = match summoner {
-                        0 => String::new(),
-                        guid => names
-                            .resolve(guid, &commands)
-                            .unwrap_or_default()
-                            .to_owned(),
-                    };
+                    let resolved = (summoner != 0)
+                        .then(|| names.resolve(summoner, &commands).map(str::to_owned))
+                        .flatten();
+                    if let Some(waits) = name_waits.as_deref_mut() {
+                        waits.cancel(|w| w == crate::names::NameWait::Summon);
+                        if summoner != 0 && resolved.is_none() {
+                            waits.wait(
+                                crate::names::NameKey::Player(summoner),
+                                crate::names::NameWait::Summon,
+                            );
+                        }
+                    }
+                    summon.name = resolved.unwrap_or_default();
                     summon.area = super::area_name(zone, areas.as_deref());
                     super::trace_fire("CONFIRM_SUMMON");
                     ui.fire("CONFIRM_SUMMON", Vec::new());
@@ -312,8 +324,7 @@ pub(crate) struct UiSummonPlugin;
 impl Plugin for UiSummonPlugin {
     fn build(&self, app: &mut App) {
         net::register(app);
-        app.init_resource::<SummonState>()
-            .add_systems(Update, drain_summon.in_set(UiDrain));
+        app.init_resource::<SummonState>();
     }
 }
 
@@ -346,6 +357,10 @@ mod tests {
         assert_eq!(summon.time_left_ms(160.0), 60_000);
         assert_eq!(summon.time_left_ms(220.0), 0, "expired, not negative");
         assert_eq!(summon.time_left_ms(9_999.0), 0);
+        // A clock whose seconds do not survive the add: the latching frame still reads the whole delay (`0x5164c8`).
+        let now = 36.886_194_806_050_03;
+        summon.latch(0x2a, 1519, 120_000, now);
+        assert_eq!(summon.time_left_ms(now) / 1000, 120);
     }
 
     /// `0x6d86fc`: a dead or ghost player declines and leaves a live question exactly as it was;

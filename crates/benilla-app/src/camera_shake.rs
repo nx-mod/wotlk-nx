@@ -29,10 +29,11 @@ use bevy::prelude::*;
 use benilla_formats::{CameraShake, CameraShakeCatalog, SpellShakeGroup};
 
 use crate::creature_anim::{
-    footfall_culls, footfall_side, move_flags, AnimSoundEvent, MovementState, SpellKitShake,
+    footfall_side, move_flags, AnimSoundEvent, MovementState, SpellKitShake,
 };
 use crate::entities::Creatures;
-use crate::net::{Embodied, NetEntity, ObjectStore, Spline};
+use crate::footfall::Footfalls;
+use crate::net::{Embodied, NetEntity, Spline};
 use crate::player::ViewSubject;
 use benilla_assets::{AssetSet, LockRecover, WorldAssets};
 use benilla_protocol::EntityKind;
@@ -165,11 +166,21 @@ impl Plugin for CameraShakePlugin {
             // Capture-gated with the applier (in `crate::player`), which is what retires
             // records: an emitter running without it would leak a record per footfall.
             .add_systems(
-                Update,
-                (fire_shakes, fire_kit_shakes)
-                    .in_set(WorldStage::Present)
-                    // A missile's targeting kit shakes from the visuals set.
-                    .after(crate::entities::EntityVisualsSet)
+                PostUpdate,
+                (
+                    // The kit play appends its shakes (`0x73b140` at `0x73b4f7`) in the scene,
+                    // after its models and ahead of its keys (`0x81c9c0` at `0x79ac08`), so a tie
+                    // keeps the kit's.
+                    fire_kit_shakes
+                        .in_set(benilla_world::schedule::WorldWork::Scene)
+                        .after(benilla_world::schedule::SceneModels)
+                        .before(crate::go_anim::AnimKeyFire),
+                    // The footfalls' and thuds' shakes, off the keys the scene fired, read where
+                    // they fired, ahead of the emitters' pump that moves its own sounds.
+                    fire_shakes
+                        .in_set(WorldStage::Present)
+                        .before(crate::sound::EmitterPump),
+                )
                     .run_if(not(resource_exists::<crate::run_mode::CaptureMode>)),
             );
     }
@@ -200,13 +211,7 @@ fn fire_shakes(
     mut events: MessageReader<AnimSoundEvent>,
     time: Res<Time>,
     units: Query<(&NetEntity, &GlobalTransform)>,
-    parents: Query<&ChildOf>,
-    roots: Query<(
-        Option<&ObjectStore>,
-        Option<&MovementState>,
-        Option<&NetEntity>,
-    )>,
-    camera: Query<&GlobalTransform, With<WorldCamera>>,
+    steps: Footfalls,
     creatures: Option<Res<Creatures>>,
     shakes: Option<Res<Shakes>>,
     mut live: ResMut<CameraShakes>,
@@ -215,9 +220,6 @@ fn fire_shakes(
         return;
     }
     let (Some(creatures), Some(shakes)) = (creatures, shakes) else {
-        return;
-    };
-    let Ok(eye) = camera.single().map(|t| t.translation()) else {
         return;
     };
     let now = time.elapsed_secs();
@@ -246,14 +248,8 @@ fn fire_shakes(
         }
         // The root unit's own model row and state: a rider gets its mount's footprints but not its
         // shake.
-        let mut root = ev.entity;
-        while let Ok(child_of) = parents.get(root) {
-            root = child_of.parent();
-        }
-        let Ok((store, movement, root_net)) = roots.get(root) else {
-            continue;
-        };
-        let display = root_net.unwrap_or(net).display_id;
+        let root = steps.unit_of(ev.entity);
+        let display = units.get(root).map_or(net, |(own, _)| own).display_id;
         let Some(id) = display.and_then(|d| {
             if thud {
                 creatures.death_thud_shake(d)
@@ -271,23 +267,13 @@ fn fire_shakes(
             live.add(*row, transform.translation(), now);
             continue;
         }
-        // The footstep gates in the reference's order: hover, stealth, ghost, then 50 yd from the
-        // camera, outside the `showfootprints` gate.
-        if movement.is_some_and(|m| m.flags & move_flags::HOVER != 0) {
-            continue;
-        }
-        if let Some(store) = store {
-            if store.0.unit_is_stealthed() || store.0.player_is_ghost() {
-                continue;
-            }
-        }
         // The fired key's own point, as the decal derives it: 75 shipped models author some
         // 4CC more than once.
         let foot = ev.pos.unwrap_or_else(|| transform.translation());
-        if footfall_culls(eye, foot) {
-            continue;
+        // The handler's gates, and no CVar (`0x723b88`).
+        if steps.passes(root, foot) {
+            live.add(*row, foot, now);
         }
-        live.add(*row, foot, now);
     }
 }
 
@@ -324,7 +310,8 @@ fn on_camera_shake(
 fn fire_kit_shakes(
     mut events: MessageReader<SpellKitShake>,
     time: Res<Time>,
-    transforms: Query<&GlobalTransform>,
+    // Ahead of the scene's propagation: the unit's place this frame.
+    transforms: crate::pass_now::PlacedNow,
     shakes: Option<Res<Shakes>>,
     mut live: ResMut<CameraShakes>,
 ) {
@@ -336,7 +323,7 @@ fn fire_kit_shakes(
     for ev in events.read() {
         let (group, at) = match *ev {
             SpellKitShake::Play { entity, group } => {
-                let Ok(t) = transforms.get(entity) else {
+                let Some(t) = transforms.global(entity) else {
                     continue; // the unit went away between the kit play and this drain
                 };
                 (group, t.translation())
@@ -361,7 +348,8 @@ type FollowedUnit = (
 /// live, not-done spline (`[[unit+0x118]+0xa4]`) carrying `0x200`, the shared fly-or-swim bit. A
 /// ground spline such as Charge does not suspend.
 fn suspended(mv: Option<&MovementState>, spline: Option<&Spline>) -> bool {
-    mv.is_some_and(|m| m.flags & move_flags::SWIMMING != 0) || spline.is_some_and(|s| !s.grounded)
+    mv.is_some_and(|m| m.flags.intersects(move_flags::SWIMMING))
+        || spline.is_some_and(|s| !s.grounded)
 }
 
 /// Add this frame's shake to the seated eye.
@@ -606,6 +594,55 @@ mod tests {
             })
     }
 
+    /// A step shakes through the handler's gates and whatever `showfootprints` says; the death thud
+    /// has no gate.
+    #[test]
+    fn a_step_shakes_through_the_handlers_gates_alone() {
+        use bevy::ecs::message::Messages;
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut world = crate::footfall::tests::stage();
+        world.init_resource::<Messages<AnimSoundEvent>>();
+        world.init_resource::<Time>();
+        world.insert_resource(crate::footfall::FootfallSwitches { prints: false });
+        world.insert_resource(Shakes(spell_catalog()));
+        world.insert_resource(Creatures::from_catalog(
+            benilla_formats::CreatureCatalog::from_footfalls([(1, 0, -1, 4)]),
+        ));
+        let unit = world
+            .spawn((
+                GlobalTransform::default(),
+                NetEntity {
+                    kind: EntityKind::Unit,
+                    display_id: Some(1),
+                    scale: 1.0,
+                },
+            ))
+            .id();
+        let shook = |world: &mut World, ident: [u8; 4]| {
+            world.insert_resource(CameraShakes::default());
+            world.resource_mut::<Messages<AnimSoundEvent>>().clear();
+            world.write_message(AnimSoundEvent {
+                entity: unit,
+                ident,
+                data: 0,
+                anim_id: 0,
+                pos: None,
+            });
+            world.run_system_once(fire_shakes).unwrap();
+            world.resource::<CameraShakes>().live.len()
+        };
+        assert_eq!(shook(&mut world, *b"$FL0"), 1, "a plain step");
+        world
+            .entity_mut(unit)
+            .insert(crate::footfall::tests::fields(&[(
+                benilla_protocol::field::FIELD_PLAYER_FLAGS,
+                0x10,
+            )]));
+        assert_eq!(shook(&mut world, *b"$FL0"), 0, "a gate of the handler");
+        assert_eq!(shook(&mut world, *b"$DTH"), 1, "the thud");
+    }
+
     #[test]
     fn a_group_spawns_one_shake_per_populated_slot() {
         let table = spell_catalog();
@@ -696,6 +733,7 @@ mod tests {
             deck: None,
             arc: None,
             facing_fixed: false,
+            fall_from: None,
             points: vec![[0.0; 3], [1.0, 0.0, 0.0]],
             start: std::time::Instant::now(),
             duration: std::time::Duration::from_secs(1),
@@ -703,7 +741,6 @@ mod tests {
             grounded,
             catmull_rom: !grounded,
             end_facing: benilla_protocol::MonsterMoveFacing::None,
-            run_mode: true,
             cycle: None,
         };
 

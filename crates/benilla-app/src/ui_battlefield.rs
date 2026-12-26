@@ -16,20 +16,19 @@ use bevy::prelude::*;
 use benilla_assets::{AssetSet, LockRecover, MapCatalogRes, WorldAssets};
 use benilla_formats::{BattlemasterCatalog, MapCatalog};
 use benilla_protocol::messages::{
-    BattlefieldList, BattlefieldMgrNotice, BattlefieldStatus, GroupJoinedBattleground,
+    BattlefieldMgrNotice, BattlefieldStatus, GroupJoinedBattleground,
 };
 use benilla_ui::script::{
     BattlefieldInstance, BattlefieldJoin, BattlefieldListPush, BattlefieldQueueSlot,
-    BattlefieldRewardView, BattlegroundType, BattlemasterRow, ScriptValue, UiScript,
-    WorldPvpQueueView,
+    BattlefieldRequest, BattlefieldRewardView, BattlegroundType, BattlemasterRow, ScriptValue,
+    UiScript, WorldPvpQueueView,
 };
 
 use crate::names::NameCache;
-use crate::net::{ClientCommand, NetCommands, ObjectStore, SelfPlayer, WorldEnterCascadeMessage};
+use crate::net::{ClientCommand, NetCommands, ObjectStore, SelfPlayer};
 use crate::player::Player;
 use crate::ui_action::UiError;
 use crate::ui_script::live::UiEvents;
-use crate::ui_script::{UiDrain, UiFeed};
 use crate::ui_session::NpcSession;
 use crate::world_state::WorldStates;
 
@@ -40,7 +39,7 @@ pub(crate) struct BattlemasterTable(pub(crate) BattlemasterCatalog);
 /// The random battleground, whose invitation names its real type in the joined queue word.
 const RANDOM_BATTLEGROUND: u32 = 32;
 
-/// `PLAYER_FLAGS` bit 25, experience gain off: the list request's second byte (`0x54e66a`).
+/// `PLAYER_FLAGS` bit 25, experience gain off: the list request's second byte (`0x54e686`).
 const PLAYER_FLAGS_NO_XP_GAIN: u32 = 0x0200_0000;
 
 /// `UNIT_FIELD_FLAGS` bit 11, the combat bit `AcceptBattlefieldPort` refuses on (`0x54dafc`).
@@ -332,15 +331,11 @@ impl WorldPvpQueue {
 #[derive(Resource, Default)]
 pub(crate) struct WorldPvp(WorldPvpQueue);
 
-/// The battlemaster session and the joins and leaves still waiting on a name.
+/// The battlemaster session.
 #[derive(Resource, Default)]
 pub(crate) struct Battlefield {
     /// The battlemaster the VM's session names, for the walk-away close.
     battlemaster: Option<u64>,
-    /// The walk-away closed the session; the VM's half follows on the drain.
-    closed: bool,
-    /// Joined (`true`) or left guids awaiting a name (`0x54a530`, `0x54a5c0`).
-    players: Vec<(u64, bool)>,
 }
 
 /// A world entry's status request, sent once its zero has run after `PLAYER_ENTERING_WORLD`.
@@ -348,10 +343,10 @@ pub(crate) struct Battlefield {
 pub(crate) struct StatusRequestOwed(bool);
 
 impl Battlefield {
-    pub(crate) fn apply_list(&mut self, list: &BattlefieldList) {
-        if list.battlemaster != 0 && (!list.from_anywhere || list.bg_type == RANDOM_BATTLEGROUND) {
-            self.battlemaster = Some(list.battlemaster);
-        } else if !list.from_anywhere {
+    fn apply(&mut self, battlemaster: u64, from_anywhere: bool, bg_type: u32) {
+        if battlemaster != 0 && (!from_anywhere || bg_type == RANDOM_BATTLEGROUND) {
+            self.battlemaster = Some(battlemaster);
+        } else if !from_anywhere {
             self.battlemaster = None;
         }
     }
@@ -368,9 +363,17 @@ impl NpcSession for Battlefield {
     }
 
     fn close(&mut self) {
-        if self.battlemaster.take().is_some() {
-            self.closed = true;
-        }
+        self.battlemaster = None;
+    }
+}
+
+/// The interaction close's battlemaster leg (`0x51309f` -> `0x5496d0` with none), its target already zeroed: `BATTLEFIELDS_CLOSED` and the battlemaster dropped (`0x5496e1`, `0x5496f5`).
+pub(crate) fn close_by_interaction(world: &mut World) {
+    if let Some(mut state) = world.get_resource_mut::<Battlefield>() {
+        state.battlemaster = None;
+    }
+    if let Some(mut ui) = world.get_resource_mut::<UiEvents>() {
+        ui.write(UiScript::close_battlemaster);
     }
 }
 
@@ -686,6 +689,20 @@ fn player_line(joined: bool, name: &str) -> UiError {
     }
 }
 
+/// A join's or leave's callback at its turn on the record (`0x54a530`, `0x54a5c0`): its line with
+/// the name read now; an unnamed record shows none (`0x54a567`).
+pub(crate) fn player_name_callback(world: &mut World, guid: u64, joined: bool) {
+    let Some(name) = world
+        .get_resource::<NameCache>()
+        .and_then(|n| cached_full_name(n, guid))
+    else {
+        return;
+    };
+    if let Some(mut ui) = world.get_resource_mut::<UiEvents>() {
+        crate::ui_action::show_in_turn(&mut ui, "ui_battlefield", player_line(joined, &name));
+    }
+}
+
 /// A cached player's name as the join and leave callbacks read it, never asking (`0x54a569`).
 fn cached_full_name(names: &NameCache, guid: u64) -> Option<String> {
     let name = names.peek(guid)?;
@@ -695,105 +712,89 @@ fn cached_full_name(names: &NameCache, guid: u64) -> Option<String> {
     })
 }
 
-/// The VM's sends (`0x54cc70`, `0x54e5b0`, `0x54da10`, `0x54c250`) and the battlemaster walk-away close (`0x5496d0`).
-fn drain_battlefield(
-    (script, _live): (Option<NonSendMut<UiScript>>, crate::ui_script::LendLive),
-    mut state: ResMut<Battlefield>,
-    queue: Res<BattlefieldQueue>,
-    self_q: Query<&ObjectStore, With<SelfPlayer>>,
-    commands: Res<NetCommands>,
-) {
-    let Some(mut script) = script else {
+/// Our player's store by the active player's guid through the object lookup (`0x4d3790`,
+/// `0x4d4db0`).
+fn own_store(world: &World) -> Option<&ObjectStore> {
+    let guid = world.get_resource::<crate::net::SelfGuid>()?.0?;
+    let entity = *world
+        .get_resource::<crate::net::GuidIndex>()?
+        .0
+        .get(&guid)?;
+    world.get::<ObjectStore>(entity)
+}
+
+/// One battlefield verb inside its call: its send (`0x54cc70`, `0x54e5b0`, `0x54da10`,
+/// `0x54c250`, `0x54c7a0`, the battle-manager four `0x54d4f0`, `0x54d590`, `0x54d630`, `0x54d6d0`)
+/// or the battlemaster's drop (`0x549b40`).
+pub(crate) fn run_request(world: &mut World, request: BattlefieldRequest) {
+    if let BattlefieldRequest::Close = request {
+        if let Some(mut state) = world.get_resource_mut::<Battlefield>() {
+            state.battlemaster = None;
+        }
+        return;
+    }
+    if let BattlefieldRequest::Score = request {
+        crate::ui_battlefield_score::request_score(world);
+        return;
+    }
+    let Some(net) = world.get_resource::<NetCommands>() else {
         return;
     };
-    // The interaction close's battlemaster arm clears it and signals BATTLEFIELDS_CLOSED (`0x51309f` -> `0x5496e1`).
-    if std::mem::take(&mut state.closed) {
-        script.close_battlemaster();
-    }
     let send = |c| {
-        let _ = commands.0.send(c);
+        let _ = net.0.send(c);
     };
-    for join in script.take_battlefield_joins() {
-        send(match join {
-            BattlefieldJoin::Battleground {
-                battlemaster,
-                bg_type,
-                instance_id,
-                as_group,
-            } => ClientCommand::BattlemasterJoin {
-                battlemaster,
-                bg_type,
-                instance_id,
-                as_group,
-            },
-            BattlefieldJoin::Arena {
-                battlemaster,
-                slot,
-                as_group,
-                rated,
-            } => ClientCommand::BattlemasterJoinArena {
-                battlemaster,
-                slot,
-                as_group,
-                rated,
-            },
-        });
-    }
-    let store = self_q.iter().next();
-    for bg_type in script.take_battlefield_list_requests() {
-        let xp_disabled = store.is_some_and(|s| {
-            let f = &s.0;
-            f.unit_level() < f.player_max_level() && f.player_flags() & PLAYER_FLAGS_NO_XP_GAIN != 0
-        });
-        send(ClientCommand::BattlefieldList {
+    let queue = world.get_resource::<BattlefieldQueue>();
+    let store = own_store(world);
+    match request {
+        BattlefieldRequest::Join(BattlefieldJoin::Battleground {
+            battlemaster,
             bg_type,
-            xp_disabled,
-        });
-    }
-    for (slot, accept) in script.take_battlefield_port_requests() {
-        send(ClientCommand::BattlefieldPort {
-            queue: queue.queue_word(slot),
+            instance_id,
+            as_group,
+        }) => send(ClientCommand::BattlemasterJoin {
+            battlemaster,
+            bg_type,
+            instance_id,
+            as_group,
+        }),
+        BattlefieldRequest::Join(BattlefieldJoin::Arena {
+            battlemaster,
+            slot,
+            as_group,
+            rated,
+        }) => send(ClientCommand::BattlemasterJoinArena {
+            battlemaster,
+            slot,
+            as_group,
+            rated,
+        }),
+        // The second byte: experience gain off below the level cap (`0x54e686`).
+        BattlefieldRequest::List { bg_type } => {
+            let xp_disabled = store.is_some_and(|s| {
+                let f = &s.0;
+                f.unit_level() < f.player_max_level()
+                    && f.player_flags() & PLAYER_FLAGS_NO_XP_GAIN != 0
+            });
+            send(ClientCommand::BattlefieldList {
+                bg_type,
+                xp_disabled,
+            });
+        }
+        BattlefieldRequest::Port { slot, accept } => send(ClientCommand::BattlefieldPort {
+            queue: queue.map_or(0, |q| q.queue_word(slot)),
             accept,
-        });
-    }
-    if script.take_battlefield_closes() > 0 {
-        state.battlemaster = None;
-    }
-    for _ in 0..script.take_battlefield_leave_requests() {
-        send(ClientCommand::LeaveBattlefield {
-            queue: queue.active_queue(),
-        });
-    }
-    for _ in 0..script.take_hearth_and_resurrect_requests() {
-        send(ClientCommand::HearthAndResurrect);
-    }
-    let mgr = script.take_battlefield_mgr_requests();
-    if store.is_some() {
-        for r in mgr {
-            send(ClientCommand::BattlefieldMgr(r));
+        }),
+        BattlefieldRequest::Leave => send(ClientCommand::LeaveBattlefield {
+            queue: queue.map_or(0, BattlefieldQueue::active_queue),
+        }),
+        BattlefieldRequest::HearthAndResurrect => send(ClientCommand::HearthAndResurrect),
+        // With our player held (`0x54d509`, `0x54d5a9`, `0x54d649`, `0x54d6e9`).
+        BattlefieldRequest::Mgr(r) => {
+            if store.is_some() {
+                send(ClientCommand::BattlefieldMgr(r));
+            }
         }
-    }
-}
-
-/// A cross-map worldport leaves the world first (`0x528c30`).
-pub(crate) fn leave_world_on_worldport(
-    ports: Option<MessageReader<crate::net::WorldportMessage>>,
-    mut commands: Commands,
-) {
-    if ports.is_some_and(|mut p| p.read().filter(|w| w.needs_ack).count() > 0) {
-        commands.queue(leave_world);
-    }
-}
-
-/// The cascade's status request (`0x54cc40`), owed to the world entry that zeroes ahead of it.
-pub(crate) fn request_status_on_world_enter(
-    mut cascades: MessageReader<WorldEnterCascadeMessage>,
-    owed: Option<ResMut<StatusRequestOwed>>,
-) {
-    if cascades.read().next().is_some() {
-        if let Some(mut owed) = owed {
-            owed.0 = true;
-        }
+        BattlefieldRequest::Close | BattlefieldRequest::Score => {}
     }
 }
 
@@ -826,42 +827,86 @@ fn send_owed_status_request(mut owed: ResMut<StatusRequestOwed>, commands: Res<N
     }
 }
 
-/// The world leave's inspect (`0x528cd3`), duel (`0x528d23`) and battlefield (`0x528d46`) parts.
+/// The open banker (`0xbeb9a0`).
+fn bank_banker(world: &World) -> Option<u64> {
+    world
+        .get_non_send_resource::<crate::ui_bank::BankOpen>()?
+        .banker
+}
+
+/// The world leave's inspect (`0x528cd3`), loot (`0x528cd8`), item text (`0x528ce2`), taxi (`0x528cf6`), trainer (`0x528cfb`), merchant (`0x528d00`), trade (`0x528d05`), trade skill (`0x528d0f`), pet (`0x528d14`), duel (`0x528d23`), party (`0x528d32`), battlefield (`0x528d46`), talent (`0x528d4b`), auction house (`0x528d55`), stable (`0x528d5a`), barber (`0x528da5`), encounter (`0x528db4`) and interaction close (`0x528dce`) parts, in its order.
 pub(crate) fn leave_world(world: &mut World) {
     crate::ui_inspect::leave_world(world);
+    // The loot window's part (`0x528cd8`), ahead of the item text's (`0x528ce2`).
+    crate::ui_loot::leave_world(world);
+    crate::ui_item_text::leave_world(world);
+    // The gossip's part (`0x528ce7`), then the quest window's (`0x528cec`), ahead of the taxi's.
+    crate::ui_gossip::leave_world(world);
+    crate::ui_quest::leave_world(world);
+    crate::ui_taxi::leave_world(world);
+    crate::ui_trainer::leave_world(world);
+    crate::ui_merchant::leave_world(world);
+    crate::ui_trade::leave_world(world);
+    // The trade skill's item callbacks (`0x528d0f`), ahead of the pet's part.
+    crate::ui_tradeskill::leave_world(world);
+    crate::ui_pet::possess::leave_world(world);
     if let Some(mut duel) = world.get_resource_mut::<crate::ui_duel::DuelState>() {
         duel.leave_world();
     }
+    // The party's part (`0x528d32`), ahead of the battlefield's.
+    let held = world
+        .query_filtered::<(), With<crate::net::SelfPlayer>>()
+        .iter(world)
+        .next()
+        .is_some();
+    crate::ui_party::decline_at_leave_world(held, world.get_resource::<crate::net::NetCommands>());
     if let Some(mut queue) = world.get_resource_mut::<BattlefieldQueue>() {
         queue.leave_world();
     }
     if let Some(mut ui) = world.get_resource_mut::<UiEvents>() {
         ui.write(UiScript::leave_battlefield_world);
     }
+    // The talent part (`0x528d4b`, `0x528d50`), ahead of the auction house's.
+    crate::ui_talent::leave_world(world);
+    // The auction house's close (`0x528d55`), ahead of the stable's.
+    crate::ui_auction::leave_world(world);
+    crate::ui_stable::leave_world(world);
+    // The barber shop's close (`0x528da5`), then the encounter's part (`0x528db4`), ahead of the interaction close.
+    crate::ui_barber::leave_world(world);
+    crate::ui_instance::encounter_leave_world(world);
+    // The interaction close zeroes the interact target ahead of its walk (`0x528dce` -> `0x512e89`).
+    let held = world
+        .get_resource_mut::<crate::ui_session::InteractTarget>()
+        .and_then(|mut t| t.close_interaction());
+    // The interaction close's bank leg, after the stable part, on the banker holding the target (`0x512f8a`).
+    if held.is_some() && bank_banker(world) == held {
+        crate::ui_bank::bank_leg(world);
+    }
+    // Its tabard leg (`0x51300e`), then its GameObject leg (`0x5130c4` -> `0x70bac0`).
+    crate::ui_tabard::leave_world(world);
+    if let Some(held) = held {
+        crate::go_anim::interact_go(world, held, false);
+    }
+    // The registrar's part (`0x528d2d`) and the vendor's (`0x528d6e`).
+    crate::ui_petition::close_registrar(world);
+    crate::ui_petition::close_vendor(world);
     crate::ui_script::live::fire_handler_events(world);
 }
 
-/// Queue the battlefield's world entry (`0x54ca50`) for when the calling system's commands apply.
-pub(crate) fn queue_enter_world(commands: &mut Commands) {
-    commands.queue(|world: &mut World| {
-        if let Err(e) = world.run_system_cached(enter_world) {
-            warn!("ui_battlefield: the world entry did not run: {e}");
+/// The world entry's battlefield part (`0x528230` -> `0x54ca50`), its status request after its zero (`0x54cc40`).
+pub(crate) fn world_entry_part(world: &mut World) {
+    if let Err(e) = world.run_system_cached(enter_world) {
+        warn!("ui_battlefield: the world entry did not run: {e}");
+    }
+    crate::ui_battlefield_score::enter_world(world);
+    crate::ui_arena::enter_world(world);
+    if world.contains_resource::<NetCommands>() {
+        world.get_resource_or_init::<StatusRequestOwed>().0 = true;
+        if let Err(e) = world.run_system_cached(send_owed_status_request) {
+            warn!("ui_battlefield: the status request did not go out: {e}");
         }
-        crate::ui_battlefield_score::enter_world(world);
-        crate::ui_arena::enter_world(world);
-        if world.contains_resource::<NetCommands>()
-            && world.contains_resource::<StatusRequestOwed>()
-        {
-            if let Err(e) = world.run_system_cached(send_owed_status_request) {
-                warn!("ui_battlefield: the status request did not go out: {e}");
-            }
-        }
-        // The UI init clears the reload byte once its world entry returns (`0x52ae91`).
-        if let Some(mut reload) = world.get_resource_mut::<crate::ui_script::ReloadEntry>() {
-            reload.0 = false;
-        }
-        crate::ui_script::live::fire_handler_events(world);
-    });
+    }
+    crate::ui_script::live::fire_handler_events(world);
 }
 
 fn load_battlemaster_list(mut commands: Commands, assets: Option<Res<WorldAssets>>) {
@@ -892,8 +937,8 @@ mod net {
     use bevy::prelude::*;
 
     use super::{
-        cached_full_name, player_line, reward, verdict_line, Battlefield, BattlefieldListPush,
-        BattlefieldQueue, BattlemasterTable, UiScript, WorldPvp,
+        player_line, reward, verdict_line, Battlefield, BattlefieldListPush, BattlefieldQueue,
+        BattlemasterTable, WorldPvp,
     };
     use crate::names::NameCache;
     use crate::net::{NetCommands, NetHandlerApp, SelfPlayer};
@@ -906,8 +951,6 @@ mod net {
             .net_handler(K::BattlefieldList, on_list)
             .net_handler(K::GroupJoinedBattleground, on_verdict)
             .net_handler(K::BattlegroundPlayer, on_player)
-            .net_handler(K::PlayerName, on_name_answer)
-            .net_handler(K::PlayerNameMiss, on_name_answer)
             .net_handler(K::BattlefieldPortDenied, on_port_denied)
             .net_handler(K::BattlefieldMgr, on_mgr)
             .net_handler(K::Disconnected, on_session_end);
@@ -920,10 +963,14 @@ mod net {
         mut queue: ResMut<BattlefieldQueue>,
         mut state: ResMut<Battlefield>,
         mut world_pvp: ResMut<WorldPvp>,
+        mut name_waits: Option<ResMut<crate::names::NameWaits>>,
     ) {
         *queue = BattlefieldQueue::default();
         *state = Battlefield::default();
         *world_pvp = WorldPvp::default();
+        if let Some(waits) = name_waits.as_deref_mut() {
+            waits.cancel(|w| matches!(w, crate::names::NameWait::BattlefieldPlayer { .. }));
+        }
     }
 
     /// `SMSG_BATTLEFIELD_STATUS` (`0x54ae40`): the slot, on status 3 the score rebuild (`0x54b0d6`), then `UPDATE_BATTLEFIELD_STATUS` (`0x54b1a9`).
@@ -931,8 +978,8 @@ mod net {
         In(ev): In<SessionEvent>,
         mut queue: ResMut<BattlefieldQueue>,
         mut positions: ResMut<crate::ui_battlefield_positions::BattlefieldPositions>,
+        mut score: Option<ResMut<crate::ui_battlefield_score::BattlefieldScoreboard>>,
         mut ui: ResMut<UiEvents>,
-        mut tutorials: Option<MessageWriter<crate::tutorial::TutorialEvent>>,
         catalog: Option<Res<crate::world_state_ui::WorldStateUiRes>>,
         maps: Option<Res<benilla_assets::MapCatalogRes>>,
     ) {
@@ -952,15 +999,12 @@ mod net {
         // The active slot's queue-0 arm zeroes the positions and score columns (`0x54b165`, `0x54b174`).
         if queue.apply(status, instance_type) {
             positions.clear_players();
-            ui.write(UiScript::clear_battlefield_score_columns);
-        }
-        let mut tutorial = |id| {
-            if let Some(t) = tutorials.as_mut() {
-                t.write(crate::tutorial::TutorialEvent::trigger(id));
+            if let Some(sb) = score.as_deref_mut() {
+                sb.board.clear_columns();
             }
-        };
+        }
         if held && state == 2 {
-            tutorial(crate::tutorial::id::PORT_TO_BATTLEGROUND);
+            crate::tutorial::queue_trigger(&mut ui, crate::tutorial::id::PORT_TO_BATTLEGROUND);
         }
         if held && active {
             let columns = queue
@@ -968,10 +1012,23 @@ mod net {
                 .zip(catalog.as_deref())
                 .map(|(map, cat)| crate::ui_battlefield_score::score_columns(cat, map))
                 .unwrap_or_default();
-            ui.write(move |s| s.activate_battlefield_scores(columns));
+            // At its step, as every write after a raise in this handler: the columns, then the
+            // rebuild (`0x54b026`-`0x54b0d6`), ahead of `UPDATE_BATTLEFIELD_STATUS` (`0x54b1a9`).
+            if score.is_some() {
+                ui.world(move |world| {
+                    if let Some(mut sb) = world
+                        .get_resource_mut::<crate::ui_battlefield_score::BattlefieldScoreboard>()
+                    {
+                        sb.board.activate(columns);
+                    }
+                    crate::ui_battlefield_score::rebuild_in_world(world);
+                });
+            } else {
+                ui.write(move |s| s.activate_battlefield_scores(columns));
+            }
         }
         if held && state == 1 {
-            tutorial(crate::tutorial::id::BATTLEGROUND_QUEUE);
+            crate::tutorial::queue_trigger(&mut ui, crate::tutorial::id::BATTLEGROUND_QUEUE);
         }
         ui.fire(
             "UPDATE_BATTLEFIELD_STATUS",
@@ -980,11 +1037,25 @@ mod net {
     }
 
     /// `SMSG_BATTLEFIELD_LIST` (`0x54e390`): written into the VM in turn, then its source's event.
-    fn on_list(In(ev): In<SessionEvent>, mut state: ResMut<Battlefield>, mut ui: ResMut<UiEvents>) {
+    fn on_list(In(ev): In<SessionEvent>, mut ui: ResMut<UiEvents>) {
         let SessionEvent::BattlefieldList(list) = ev else {
             return;
         };
-        state.apply_list(&list);
+        // A battlemaster's list takes the interact target ahead of its event: the random battleground's (`0x54e52e`), else the battlemaster setter's (`0x54970f`).
+        let takes = list.battlemaster != 0
+            && (list.bg_type == benilla_ui::script::RANDOM_BATTLEGROUND || !list.from_anywhere);
+        if takes {
+            let battlemaster = list.battlemaster;
+            ui.world(move |w| crate::ui_session::set_interact_target(w, battlemaster));
+        }
+        // Stored in turn after the set, whose interaction close may take this battlemaster's own window first.
+        let (battlemaster, from_anywhere, bg_type) =
+            (list.battlemaster, list.from_anywhere, list.bg_type);
+        ui.world(move |w| {
+            if let Some(mut state) = w.get_resource_mut::<Battlefield>() {
+                state.apply(battlemaster, from_anywhere, bg_type);
+            }
+        });
         let push = BattlefieldListPush {
             battlemaster: list.battlemaster,
             from_anywhere: list.from_anywhere,
@@ -1016,50 +1087,25 @@ mod net {
     /// A join or leave (`0x54b510`): the line now with the name cached (`0x54b5a9`), else from its name callback.
     pub(super) fn on_player(
         In(ev): In<SessionEvent>,
-        mut state: ResMut<Battlefield>,
         names: Res<NameCache>,
+        mut name_waits: Option<ResMut<crate::names::NameWaits>>,
         commands: Res<NetCommands>,
         mut ui: ResMut<UiEvents>,
     ) {
         let SessionEvent::BattlegroundPlayer { guid, joined } = ev else {
             return;
         };
-        match names.full_name(guid, &commands) {
-            Some(name) => show_in_turn(&mut ui, "ui_battlefield", player_line(joined, &name)),
-            None => state.players.push((guid, joined)),
-        }
-    }
-
-    /// A name answer runs the join and leave callbacks filed for it (`0x54a530`, `0x54a5c0`); an unnamed answer shows none (`0x54a567`).
-    pub(super) fn on_name_answer(
-        In(ev): In<SessionEvent>,
-        mut state: ResMut<Battlefield>,
-        names: Res<NameCache>,
-        mut ui: ResMut<UiEvents>,
-    ) {
-        use benilla_protocol::messages::NameQueryMiss;
-        let guid = match ev {
-            SessionEvent::PlayerName { guid, .. } => guid,
-            SessionEvent::PlayerNameMiss {
-                miss: NameQueryMiss::Retry,
-                ..
-            } => return,
-            SessionEvent::PlayerNameMiss { guid, .. } => guid,
-            _ => return,
-        };
-        if !state.players.iter().any(|&(g, _)| g == guid) {
+        let Some(name) = names.full_name(guid, &commands) else {
+            // The join's or leave's callback on the record (`0x54a530`, `0x54a5c0`).
+            if let Some(waits) = name_waits.as_deref_mut() {
+                waits.wait(
+                    crate::names::NameKey::Player(guid),
+                    crate::names::NameWait::BattlefieldPlayer { joined },
+                );
+            }
             return;
-        }
-        let name = cached_full_name(&names, guid);
-        state.players.retain(|&(g, joined)| {
-            if g != guid {
-                return true;
-            }
-            if let Some(name) = &name {
-                show_in_turn(&mut ui, "ui_battlefield", player_line(joined, name));
-            }
-            false
-        });
+        };
+        show_in_turn(&mut ui, "ui_battlefield", player_line(joined, &name));
     }
 
     /// `SMSG_BATTLEFIELD_PORT_DENIED` (`0x54d4b0`): `ERR_PLAYER_DEAD`, with our player held.
@@ -1089,17 +1135,29 @@ mod net {
             .as_deref()
             .and_then(|a| a.0.get(here))
             .map_or(0, |r| r.zone_id);
-        if matches!(
+        let cleared_afk = matches!(
             notice,
             benilla_protocol::messages::BattlefieldMgrNotice::Entered {
                 cleared_afk: true,
                 ..
             }
-        ) {
-            ui.system_line("CLEARED_AFK", Vec::new());
+        );
+        if !cleared_afk {
+            let (event, args) = world_pvp.0.apply(notice, (here, parent));
+            ui.fire(event, args);
+            return;
         }
-        let (event, args) = world_pvp.0.apply(notice, (here, parent));
-        ui.fire(event, args);
+        ui.system_line("CLEARED_AFK", Vec::new());
+        // The entry's write and event after the line's add (`0x54992b` before `0x549988`).
+        ui.world(move |world| {
+            let Some(mut world_pvp) = world.get_resource_mut::<WorldPvp>() else {
+                return;
+            };
+            let (event, args) = world_pvp.0.apply(notice, (here, parent));
+            if let Some(mut ui) = world.get_resource_mut::<UiEvents>() {
+                ui.fire(event, args);
+            }
+        });
     }
 }
 
@@ -1112,23 +1170,7 @@ impl Plugin for BattlefieldPlugin {
             .init_resource::<StatusRequestOwed>()
             .init_resource::<BattlefieldQueue>()
             .init_resource::<WorldPvp>()
-            .add_systems(Startup, load_battlemaster_list.after(AssetSet::Open))
-            .add_systems(
-                Update,
-                (
-                    leave_world_on_worldport
-                        .in_set(benilla_world::schedule::WorldStage::Net)
-                        .after(crate::net::enter_world_on_self_create),
-                    // Owed ahead of the world entry, which sends it after the mail query's.
-                    request_status_on_world_enter
-                        .in_set(UiFeed)
-                        .after(crate::ui_mail::send_query_next_mail_time_on_enter)
-                        .before(crate::ui_unit::EnterWorldFeed),
-                    crate::ui_session::close_npc_session_out_of_range::<Battlefield>
-                        .before(drain_battlefield),
-                    drain_battlefield.in_set(UiDrain),
-                ),
-            );
+            .add_systems(Startup, load_battlemaster_list.after(AssetSet::Open));
     }
 }
 
@@ -1256,59 +1298,44 @@ mod tests {
         assert!(!q.apply_at(zero, None, now), "no active slot left to clear");
     }
 
-    /// The cascade only owes the request; the world entry zeroes, then sends it (`0x54cb57`, `0x54cb5d`, `0x54cc40`).
+    /// The world entry's battlefield part zeroes, then sends the status request (`0x54cb57`, `0x54cb5d`, `0x54cc40`); a request already sent owes nothing.
     #[test]
-    fn the_world_entry_zeroes_then_sends_the_owed_request() {
+    fn the_world_entry_zeroes_then_sends_the_request() {
         let (tx, rx) = crossbeam_channel::unbounded();
         let mut app = App::new();
         app.insert_resource(NetCommands(tx))
             .init_resource::<BattlefieldQueue>()
             .init_resource::<Battlefield>()
-            .init_resource::<StatusRequestOwed>()
-            .add_message::<WorldEnterCascadeMessage>()
-            .add_systems(Update, request_status_on_world_enter);
+            .init_resource::<StatusRequestOwed>();
         let now = Instant::now();
         app.world_mut()
             .resource_mut::<BattlefieldQueue>()
             .apply_at(status(0, 1), None, now);
-        app.world_mut().write_message(WorldEnterCascadeMessage);
-        app.update();
         let status_now = |app: &App| {
             app.world().resource::<BattlefieldQueue>().slots()[0]
                 .as_ref()
                 .map(|(s, _)| s.status)
         };
-        assert_eq!(rx.try_iter().count(), 0, "the cascade sends nothing");
-        assert_eq!(status_now(&app), Some(1), "held until the world entry");
-
-        let entry = |app: &mut App| {
-            app.world_mut().run_system_cached(enter_world).unwrap();
-            app.world_mut()
-                .run_system_cached(send_owed_status_request)
-                .unwrap();
-        };
-        entry(&mut app);
+        app.world_mut().run_system_cached(enter_world).unwrap();
+        app.world_mut().resource_mut::<StatusRequestOwed>().0 = true;
+        app.world_mut()
+            .run_system_cached(send_owed_status_request)
+            .unwrap();
         assert!(matches!(
             rx.try_iter().collect::<Vec<_>>().as_slice(),
             [ClientCommand::BattlefieldStatusRequest]
         ));
         assert_eq!(status_now(&app), Some(0), "zeroed ahead of the request");
-
-        // An answer lands; a world entry with no cascade owes nothing.
-        app.world_mut()
-            .resource_mut::<BattlefieldQueue>()
-            .apply_at(status(0, 1), None, now);
         app.world_mut()
             .run_system_cached(send_owed_status_request)
             .unwrap();
-        assert_eq!(rx.try_iter().count(), 0);
-        assert_eq!(status_now(&app), Some(1));
+        assert_eq!(rx.try_iter().count(), 0, "spent");
     }
 
-    /// A join waits on its name; the answer shows each line filed for it in its turn (`0x54a530`, `0x54a5c0`), a retry keeps them, a denial drops them silently (`0x54a567`).
+    /// A join waits on its name; the answer shows each line filed for it in its turn (`0x54a530`, `0x54a5c0`), a denial drops them silently (`0x54a567`).
     #[test]
     fn a_name_answer_runs_the_join_and_leave_callbacks_filed_for_it() {
-        use benilla_protocol::messages::NameQueryMiss;
+        use crate::names::{NameKey, NameWait};
         use benilla_protocol::SessionEvent;
         use bevy::ecs::system::RunSystemOnce;
         let (tx, _rx) = crossbeam_channel::unbounded();
@@ -1316,48 +1343,33 @@ mod tests {
         w.insert_resource(NetCommands(tx));
         w.init_resource::<Battlefield>();
         w.init_resource::<NameCache>();
+        w.init_resource::<crate::names::NameWaits>();
         w.init_resource::<UiEvents>();
         let player = |guid, joined| SessionEvent::BattlegroundPlayer { guid, joined };
         for ev in [player(0x10, true), player(0x10, false), player(0x11, true)] {
             w.run_system_once_with(net::on_player, ev).unwrap();
         }
         assert!(w.resource::<UiEvents>().is_empty(), "no name: no line yet");
-        assert_eq!(w.resource::<Battlefield>().players.len(), 3);
-
-        let retry = SessionEvent::PlayerNameMiss {
-            guid: 0x10,
-            miss: NameQueryMiss::Retry,
-        };
-        w.run_system_once_with(net::on_name_answer, retry).unwrap();
-        assert_eq!(
-            w.resource::<Battlefield>().players.len(),
-            3,
-            "a retry keeps them"
-        );
+        assert_eq!(w.resource::<crate::names::NameWaits>().waiting().len(), 3);
 
         w.resource_mut::<NameCache>()
             .insert_player(0x10, "Brisca".into(), None);
-        let named = SessionEvent::PlayerName {
-            guid: 0x10,
-            name: "Brisca".into(),
-            realm: String::new(),
-            race: 1,
-            class: 1,
-            gender: 0,
-            declensions: None,
-        };
-        w.run_system_once_with(net::on_name_answer, named).unwrap();
+        crate::names::run_waits_now(&mut w, NameKey::Player(0x10));
         assert_eq!(w.resource::<UiEvents>().names(), ["<world>", "<world>"]);
-        assert_eq!(w.resource::<Battlefield>().players, [(0x11, true)]);
+        assert_eq!(
+            w.resource::<crate::names::NameWaits>().waiting(),
+            [(
+                NameKey::Player(0x11),
+                NameWait::BattlefieldPlayer { joined: true }
+            )]
+        );
 
         *w.resource_mut::<UiEvents>() = UiEvents::default();
-        let denied = SessionEvent::PlayerNameMiss {
-            guid: 0x11,
-            miss: NameQueryMiss::Deny,
-        };
-        w.run_system_once_with(net::on_name_answer, denied).unwrap();
+        w.resource_mut::<NameCache>()
+            .insert_player(0x11, String::new(), None);
+        crate::names::run_waits_now(&mut w, NameKey::Player(0x11));
         assert!(w.resource::<UiEvents>().is_empty(), "no record: no line");
-        assert!(w.resource::<Battlefield>().players.is_empty());
+        assert!(w.resource::<crate::names::NameWaits>().waiting().is_empty());
     }
 
     #[test]

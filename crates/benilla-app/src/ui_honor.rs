@@ -13,7 +13,6 @@
 //! Deviation: a currency loss's sound kit (`0x6da400`) is not played, as no sound kit is keyed by
 //! name here.
 
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use bevy::prelude::*;
@@ -21,7 +20,6 @@ use bevy::prelude::*;
 use benilla_protocol::ObjectFields;
 use benilla_ui::script::{HonorState, ScriptValue, UiScript};
 
-use crate::net::{ClientCommand, NetCommands};
 use crate::ui_script::live::UiEvents;
 
 /// The inspect-honor reply's handler; the honor award, `SMSG_PVP_CREDIT`, is the chat family's.
@@ -37,10 +35,11 @@ mod net {
         app.net_handler(SessionEventKind::InspectHonorStats, on_inspect_stats);
     }
 
-    /// `MSG_INSPECT_HONOR_STATS` (`0x5e7a50`): the target's reply alone (`0x5e7a68`), held, then `INSPECT_HONOR_UPDATE` (`0x5e7aee`).
+    /// `MSG_INSPECT_HONOR_STATS` (`0x5e7a50`): the target's reply alone (`0x5e7a68`), its cells, the latch set and the ask done (`0x5e7ada`, `0x5e7ae4`), then `INSPECT_HONOR_UPDATE` (`0x5e7aee`).
     pub(super) fn on_inspect_stats(
         In(ev): In<SessionEvent>,
         target: Res<crate::ui_inspect::InspectGuid>,
+        mut honor: ResMut<crate::ui_inspect::InspectHonor>,
         mut ui: ResMut<UiEvents>,
     ) {
         let SessionEvent::InspectHonorStats(r) = ev else {
@@ -58,7 +57,7 @@ mod net {
             lifetime_hk: r.lifetime_hk,
             highest_rank: r.highest_rank,
         };
-        ui.write(move |s| s.set_inspect_honor(Some(data)));
+        honor.reply(data);
         ui.fire("INSPECT_HONOR_UPDATE", Vec::new());
     }
 }
@@ -70,38 +69,8 @@ impl Plugin for UiHonorPlugin {
         net::register(app);
         app.init_resource::<PvpCooldown>()
             .init_resource::<crate::ui_inspect::InspectGuid>()
-            .init_resource::<crate::nameplates::PvpNameStrings>()
-            .add_systems(
-                Update,
-                drain_inspect_honor_requests.in_set(crate::ui_script::UiDrain),
-            )
-            // A VM holder, so after the tick; before the driver, so a new VM's strings reach the
-            // lines the frame it arrives.
-            .add_systems(
-                Update,
-                feed_pvp_name_strings
-                    .in_set(crate::ui_script::UiDrain)
-                    .before(crate::nameplates::drive_nameplates),
-            );
-    }
-}
-
-/// `RequestInspectHonorData()` (`0x5e9140`): a send for the inspect target (`0x5e91a1`), none without one (`0x5e916c`).
-fn drain_inspect_honor_requests(
-    (script, _live): (Option<NonSendMut<UiScript>>, crate::ui_script::LendLive),
-    target: Res<crate::ui_inspect::InspectGuid>,
-    commands: Res<NetCommands>,
-) {
-    let Some(mut script) = script else {
-        return;
-    };
-    for _ in 0..script.take_inspect_honor_requests() {
-        let target = target.get();
-        if target == 0 {
-            debug!("honor: inspect-honor request with no inspect target — not sent");
-            continue;
-        }
-        let _ = commands.0.send(ClientCommand::InspectHonorStats { target });
+            .init_resource::<crate::ui_inspect::InspectHonor>()
+            .init_resource::<crate::nameplates::PvpNameStrings>();
     }
 }
 
@@ -221,34 +190,28 @@ pub(crate) fn is_honor_watch(index: u16) -> bool {
     )
 }
 
-/// The overhead name's medal and flag-tag strings ([`crate::nameplates::PvpNameStrings`]), read
-/// off a VM the first frame it is in the world. Every VM is installed whole, outside `Update` (the
-/// boot VM with `GlobalStrings.lua` run, a world VM after its FrameXML and addon load), so the read
-/// sees what the load defined; any other frame pays one compare.
-fn feed_pvp_name_strings(
-    (script, _live): (Option<NonSend<UiScript>>, crate::ui_script::LendLive),
-    mut strings: ResMut<crate::nameplates::PvpNameStrings>,
-) {
-    let Some(script) = script else {
-        return;
-    };
-    if strings.session() != Some(script.session()) {
-        strings.set(script.session(), pvp_name_strings(&script));
-    }
+/// The overhead name's VM strings, read at the name's build: the flag tags (`0x819d40` from
+/// `0x6dc90f`, `0x6dc95d`) and the `PVP_MEDAL<n>` title strings (`0x72a3f5`), as the build asks for
+/// each. The title rows and the session the live lines were built under ride beside them.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct NameStrings<'w> {
+    vm: Option<NonSend<'w, UiScript>>,
+    pub(crate) held: ResMut<'w, crate::nameplates::PvpNameStrings>,
 }
 
-/// The [`benilla_ui::script::pvp_name_global_keys`] and the name flag tags
-/// ([`crate::nameplates::FLAG_TAG_KEYS`]) that `script` defines, with their values.
-fn pvp_name_strings(script: &UiScript) -> HashMap<String, String> {
-    benilla_ui::script::pvp_name_global_keys()
-        .into_iter()
-        .chain(
-            crate::nameplates::FLAG_TAG_KEYS
-                .iter()
-                .map(|(_, key)| (*key).to_owned()),
-        )
-        .filter_map(|key| benilla_ui::strings::global(script.lua(), &key).map(|value| (key, value)))
-        .collect()
+impl NameStrings<'_> {
+    /// The global `key` as the VM defines it now; `None` with no VM or no such string.
+    pub(crate) fn global(&self, key: &str) -> Option<String> {
+        benilla_ui::strings::global(self.vm.as_deref()?.lua(), key)
+    }
+
+    /// Move the held session to the VM's, so a new VM rebuilds the live lines.
+    pub(crate) fn sync_session(&mut self) {
+        let session = self.vm.as_deref().map(UiScript::session);
+        if self.held.session() != session {
+            self.held.set_session(session);
+        }
+    }
 }
 
 /// Our honor block off our descriptor, `None` until its private fields stream.
@@ -263,8 +226,6 @@ pub(crate) fn honor_of(f: &ObjectFields) -> Option<HonorState> {
         lifetime_hk: f.player_lifetime_honorable_kills().unwrap_or(0),
         // The highest lifetime rank, private `PLAYER_FIELD_BYTES` byte 3 (`0x611bc4`).
         highest_rank: f.player_honor_rank().unwrap_or(0),
-        // No current rank streams: 3.3.5a's `PLAYER_BYTES_3` byte 3 is the arena faction.
-        rank: 0,
         honor_currency: f.player_honor_currency().unwrap_or(0),
         arena_currency: f.player_arena_currency().unwrap_or(0),
     })
@@ -346,68 +307,41 @@ mod tests {
         script
     }
 
-    /// The read takes the overhead name's medal and flag-tag keys a VM defines, and nothing else.
+    /// The name build reads each string off the VM at its step (`0x819d40` from `0x6dc90f`), so a
+    /// global a VM sets after its load reaches the next line built; a new VM moves the session the
+    /// live lines were built under, so they rebuild.
     #[test]
-    fn the_name_strings_read_takes_only_the_medal_and_tag_keys() {
-        let strings = pvp_name_strings(&vm(r#"PVP_MEDAL1 = "Guardian"
-               CHAT_FLAG_DND = "<DND>"
-               UNIT_PVP_NAME = "%s %s"
-               GARBAGE_KEY = "x""#));
-        assert_eq!(
-            strings.get("PVP_MEDAL1").map(String::as_str),
-            Some("Guardian")
-        );
-        assert_eq!(
-            strings.get("CHAT_FLAG_DND").map(String::as_str),
-            Some("<DND>")
-        );
-        assert!(!strings.contains_key("CHAT_FLAG_AFK"), "an undefined tag");
-        assert!(
-            !strings.contains_key("UNIT_PVP_NAME"),
-            "only the medal and tag keys"
-        );
-        assert!(!strings.contains_key("GARBAGE_KEY"));
-    }
-
-    /// Each VM is read once, the first frame it is in the world, so a world VM whose addon renames
-    /// a title reaches the overhead line.
-    #[test]
-    fn each_new_vm_is_read_once() {
+    fn the_name_build_reads_the_vms_strings_at_its_step() {
         use bevy::ecs::system::RunSystemOnce;
+        fn read(mut strings: NameStrings) -> (Option<u64>, Option<String>) {
+            strings.sync_session();
+            (strings.held.session(), strings.global("PVP_MEDAL1"))
+        }
         let mut world = World::new();
         world.init_resource::<crate::nameplates::PvpNameStrings>();
-        world.run_system_once(feed_pvp_name_strings).unwrap();
-        assert_eq!(
-            world
-                .resource::<crate::nameplates::PvpNameStrings>()
-                .session(),
-            None,
-            "no VM, no read"
-        );
-        let stock = r#"PVP_MEDAL1 = "Guardian""#;
-        let boot = vm(stock);
+        assert_eq!(world.run_system_once(read).unwrap(), (None, None), "no VM");
+        let boot = vm(r#"PVP_MEDAL1 = "Guardian""#);
         let boot_session = boot.session();
         world.insert_non_send_resource(boot);
-        world.run_system_once(feed_pvp_name_strings).unwrap();
-        let held = world.resource::<crate::nameplates::PvpNameStrings>();
-        assert_eq!(held.session(), Some(boot_session));
-        assert_eq!(held.get("PVP_MEDAL1"), Some("Guardian"));
-
-        // The same VM is not read again: a global it sets later stays out.
+        assert_eq!(
+            world.run_system_once(read).unwrap(),
+            (Some(boot_session), Some("Guardian".into()))
+        );
         world
             .non_send_resource::<UiScript>()
             .run(r#"PVP_MEDAL1 = "Later""#)
             .expect("global set");
-        world.run_system_once(feed_pvp_name_strings).unwrap();
-        let held = world.resource::<crate::nameplates::PvpNameStrings>();
-        assert_eq!(held.get("PVP_MEDAL1"), Some("Guardian"));
-
-        let world_vm = vm(&format!("{stock}\nPVP_MEDAL1 = \"Hüter\""));
+        assert_eq!(
+            world.run_system_once(read).unwrap().1.as_deref(),
+            Some("Later"),
+            "read at the build, not once per VM"
+        );
+        let world_vm = vm(r#"PVP_MEDAL1 = "Hüter""#);
         let world_session = world_vm.session();
         world.insert_non_send_resource(world_vm);
-        world.run_system_once(feed_pvp_name_strings).unwrap();
-        let held = world.resource::<crate::nameplates::PvpNameStrings>();
-        assert_eq!(held.session(), Some(world_session));
-        assert_eq!(held.get("PVP_MEDAL1"), Some("Hüter"));
+        assert_eq!(
+            world.run_system_once(read).unwrap(),
+            (Some(world_session), Some("Hüter".into()))
+        );
     }
 }

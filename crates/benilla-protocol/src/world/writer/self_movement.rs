@@ -12,25 +12,39 @@ use super::WorldWriter;
 impl WorldWriter {
     /// One `MSG_MOVE_*` packet, its opcode picked per movement transition as the reference does.
     /// `flags` may set only bits with a serialized tail: directional, turn and walk bits, and
-    /// `JUMPING`, `SWIMMING` and `ON_TRANSPORT` with `jump`, `pitch` and `transport`.
+    /// `JUMPING`, `SWIMMING` and `ON_TRANSPORT` with `jump`, `pitch` and `transport`. `flags2` is
+    /// the mover's second word, copied whole as the status builder does (`0x987153`). `seat` is the
+    /// vehicle and slot a change of seats asks for.
     pub fn send_movement(
         &mut self,
         opcode: u16,
-        flags: u32,
+        seat: Option<(u64, u8)>,
+        flags: crate::messages::MoveFlags,
+        flags2: u16,
         pos: [f32; 3],
         orientation: f32,
         pitch: f32,
         fall_time: u32,
         jump: Option<JumpInfo>,
         transport: Option<TransportPose>,
+        time: Option<u32>,
     ) -> Result<()> {
         let mut info = movement_info(pos, orientation, flags);
+        // The event's own time when it has one; else the time of the write.
+        if let Some(time) = time {
+            info.timestamp = time;
+        }
+        info.flags2 = flags2;
         // The serializer writes each tail only when its flag is set, so flag and value must agree.
         info.pitch = pitch;
         info.fall_time = fall_time;
         info.jump = jump;
         info.transport = transport;
-        self.send(opcode, &messages::movement(self.mover, &info))
+        let mut body = messages::movement(self.mover, &info);
+        if let Some((vehicle, seat)) = seat {
+            messages::seat_tail(&mut body, vehicle, seat);
+        }
+        self.send(opcode, &body)
     }
 
     /// `CMSG_SET_ACTIVE_MOVER`, full guid: the client's claim after `SMSG_CLIENT_CONTROL_UPDATE`,
@@ -47,18 +61,28 @@ impl WorldWriter {
         self.send(opcode::CMSG_FAR_SIGHT, &[u8::from(engage)])
     }
 
-    /// `CMSG_MOVE_NOT_ACTIVE_MOVER`: the released mover's packed guid, then its parting pose,
-    /// which the server re-broadcasts to observers as a stop (`HandleMoveNotActiveMover`).
+    /// `CMSG_MOVE_NOT_ACTIVE_MOVER`: the released mover's packed guid, then its parting status, its
+    /// seat or deck with it, which the server keeps as its own and re-broadcasts to observers as a
+    /// stop (`HandleMoveNotActiveMover`).
+    #[allow(clippy::too_many_arguments)] // the movement report's fields, one each
     pub fn move_not_active_mover(
         &mut self,
         guid: u64,
-        flags: u32,
+        flags: crate::messages::MoveFlags,
+        flags2: u16,
         pos: [f32; 3],
         orientation: f32,
+        pitch: f32,
         fall_time: u32,
+        jump: Option<JumpInfo>,
+        transport: Option<TransportPose>,
     ) -> Result<()> {
         let mut info = movement_info(pos, orientation, flags);
+        info.flags2 = flags2;
+        info.pitch = pitch;
         info.fall_time = fall_time;
+        info.jump = jump;
+        info.transport = transport;
         self.send(
             opcode::CMSG_MOVE_NOT_ACTIVE_MOVER,
             &messages::movement(guid, &info),
@@ -82,7 +106,7 @@ impl WorldWriter {
         &mut self,
         opcode: u16,
         mover: u64,
-        flags: u32,
+        flags: crate::messages::MoveFlags,
         flags2: u16,
         pos: [f32; 3],
         orientation: f32,
@@ -134,28 +158,6 @@ impl WorldWriter {
         self.send(opcode, &messages::vehicle_guid(guid))
     }
 
-    /// `CMSG_DISMISS_CONTROLLED_VEHICLE` with our pose, or with `seat`
-    /// `CMSG_CHANGE_SEATS_ON_CONTROLLED_VEHICLE`.
-    pub fn controlled_vehicle(
-        &mut self,
-        mover: u64,
-        flags: u32,
-        pose: ([f32; 3], f32),
-        seat: Option<(u64, u8)>,
-    ) -> Result<()> {
-        let info = movement_info(pose.0, pose.1, flags);
-        match seat {
-            None => self.send(
-                opcode::CMSG_DISMISS_CONTROLLED_VEHICLE,
-                &messages::dismiss_controlled_vehicle(mover, &info),
-            ),
-            Some((vehicle, seat)) => self.send(
-                opcode::CMSG_CHANGE_SEATS_ON_CONTROLLED_VEHICLE,
-                &messages::change_seats_on_controlled_vehicle(mover, &info, vehicle, seat),
-            ),
-        }
-    }
-
     /// `CMSG_TIME_SYNC_RESP`: answer a time-sync request with our movement clock at `client_ms`.
     pub fn time_sync_resp(&mut self, counter: u32, client_ms: u32) -> Result<()> {
         self.send(
@@ -164,16 +166,28 @@ impl WorldWriter {
         )
     }
 
-    /// `CMSG_MOVE_SPLINE_DONE`: owed, at rest, when an `SMSG_MONSTER_MOVE` on our own guid ends.
+    /// `CMSG_MOVE_SPLINE_DONE`: owed when an `SMSG_MONSTER_MOVE` on our mover ends, with the
+    /// mover's whole status (`0x71f210`), each tail under its flag as [`Self::send_movement`].
     /// The server checks `spline_id` against its newest, then relocates us and tells observers.
+    #[allow(clippy::too_many_arguments)] // the movement report's fields, one each
     pub fn move_spline_done(
         &mut self,
-        flags: u32,
+        flags: crate::messages::MoveFlags,
+        flags2: u16,
         pos: [f32; 3],
         orientation: f32,
+        pitch: f32,
+        fall_time: u32,
+        jump: Option<JumpInfo>,
+        transport: Option<TransportPose>,
         spline_id: u32,
     ) -> Result<()> {
-        let info = movement_info(pos, orientation, flags);
+        let mut info = movement_info(pos, orientation, flags);
+        info.flags2 = flags2;
+        info.pitch = pitch;
+        info.fall_time = fall_time;
+        info.jump = jump;
+        info.transport = transport;
         self.send(
             opcode::CMSG_MOVE_SPLINE_DONE,
             &messages::move_spline_done(self.mover, &info, spline_id),
@@ -193,7 +207,8 @@ impl WorldWriter {
         guid: u64,
         counter: u32,
         speed: f32,
-        flags: u32,
+        flags: crate::messages::MoveFlags,
+        flags2: u16,
         pos: [f32; 3],
         orientation: f32,
         pitch: f32,
@@ -202,6 +217,7 @@ impl WorldWriter {
         transport: Option<TransportPose>,
     ) -> Result<()> {
         let mut info = movement_info(pos, orientation, flags);
+        info.flags2 = flags2;
         info.pitch = pitch;
         info.fall_time = fall_time;
         info.jump = jump;
@@ -221,16 +237,28 @@ impl WorldWriter {
         )
     }
 
-    /// `CMSG_MOVE_SET_COLLISION_HGT_ACK`: the grant's counter, our pose and the height it set.
+    /// `CMSG_MOVE_SET_COLLISION_HGT_ACK`: the grant's counter, our live status as the drain writes
+    /// it (`0x7413f0`), the flags, pose, pitch, fall time, jump tail and transport, and the height.
+    #[allow(clippy::too_many_arguments)] // the height beside the live status
     pub fn collision_height_ack(
         &mut self,
         guid: u64,
         counter: u32,
         height: f32,
-        flags: u32,
+        flags: crate::messages::MoveFlags,
+        flags2: u16,
         pose: ([f32; 3], f32),
+        pitch: f32,
+        fall_time: u32,
+        jump: Option<JumpInfo>,
+        transport: Option<TransportPose>,
     ) -> Result<()> {
-        let info = movement_info(pose.0, pose.1, flags);
+        let mut info = movement_info(pose.0, pose.1, flags);
+        info.flags2 = flags2;
+        info.pitch = pitch;
+        info.fall_time = fall_time;
+        info.jump = jump;
+        info.transport = transport;
         self.send(
             opcode::CMSG_MOVE_SET_COLLISION_HGT_ACK,
             &messages::collision_height_ack(guid, counter, &info, height),
@@ -241,7 +269,8 @@ impl WorldWriter {
     /// counter and our live movement status, as the reference's drain builds it (`0x6ed17d`): the
     /// flags, pose, pitch, fall time, jump tail and transport, plus a trailing `f32` apply for all
     /// but root. Unacked, the server never applies it. `flags` must carry the mode's bit, or for a
-    /// root taken mid-fall the pending root and `FALLING`, and no moving bit beside `ROOT`.
+    /// root taken mid-fall the pending root and `FALLING`, and no moving bit beside `ROOT`; a
+    /// swim-to-fly ack's `flags2` already holds its event's bit (`0x6ed68d`, `0x6ed6b2`).
     #[allow(clippy::too_many_arguments)] // the acked mode beside the live status
     pub fn move_mode_ack(
         &mut self,
@@ -249,7 +278,8 @@ impl WorldWriter {
         counter: u32,
         mode: MoveMode,
         apply: bool,
-        flags: u32,
+        flags: crate::messages::MoveFlags,
+        flags2: u16,
         pose: ([f32; 3], f32),
         pitch: f32,
         fall_time: u32,
@@ -257,14 +287,11 @@ impl WorldWriter {
         transport: Option<TransportPose>,
     ) -> Result<()> {
         let mut info = movement_info(pose.0, pose.1, flags);
+        info.flags2 = flags2;
         info.pitch = pitch;
         info.fall_time = fall_time;
         info.jump = jump;
         info.transport = transport;
-        // The swim-to-fly event sets or clears its bit before the ack takes the live status.
-        if mode == MoveMode::SwimFlyTransition && apply {
-            info.flags2 |= crate::messages::FLAG2_CAN_TRANSITION_BETWEEN_SWIM_AND_FLY;
-        }
         let trailing = mode.ack_carries_apply().then_some(apply);
         self.send(
             mode.ack_opcode(apply),
@@ -280,11 +307,15 @@ impl WorldWriter {
         guid: u64,
         counter: u32,
         launch: JumpInfo,
-        flags: u32,
+        flags: crate::messages::MoveFlags,
+        flags2: u16,
         pose: ([f32; 3], f32),
+        pitch: f32,
         transport: Option<TransportPose>,
     ) -> Result<()> {
         let mut info = movement_info(pose.0, pose.1, flags);
+        info.flags2 = flags2;
+        info.pitch = pitch;
         info.fall_time = 0;
         info.jump = Some(launch);
         info.transport = transport;

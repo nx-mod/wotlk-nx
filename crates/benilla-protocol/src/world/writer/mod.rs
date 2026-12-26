@@ -58,6 +58,7 @@ mod trade;
 mod trainer;
 mod tutorial;
 mod vendor;
+mod zone;
 
 /// Write half of a split [`WorldSession`](super::WorldSession): a cloned socket and the encrypter.
 /// Movement sends need the active player confirmed as mover first
@@ -70,8 +71,6 @@ pub struct WorldWriter {
     /// language carries. vmangos drops the whole message, dot-commands included, when the
     /// character does not know the language.
     pub(super) chat_language: u32,
-    /// The `castCount` each `CMSG_CAST_SPELL` carries.
-    pub(super) cast_counter: crate::messages::CastCounter,
     /// The unit every movement packet names, set by [`Self::set_active_mover`].
     pub(super) mover: u64,
     /// The connection's Warden, whose replies this half sends.

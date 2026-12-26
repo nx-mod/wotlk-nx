@@ -7,22 +7,30 @@ use benilla_assets::AssetSet;
 use benilla_formats::{LightCatalog, LiquidKind};
 
 mod blob; // off-world light blobs (portrait booths, body panes, glue scene)
+mod character_ambient; // the area's ambient multiplier on units
 mod daynight; // the sun, moon and day/night curves
 mod global_light; // the shared global-light storage buffer
 mod overrides; // the server's light overrides
-mod prop_probes; // the interior-prop SH probe table
+mod prop_probes; // the light-probe table
 mod resolve; // the per-frame time-of-day resolve and the interior-fog crossfade
-mod sh; // the model SH probe fold
 pub use blob::LightBlob;
-pub use global_light::{new_shared_light_buffer, LightRooms, SharedLightBuffer, WorldPointLight};
+pub(crate) use character_ambient::unit_ambient;
+pub use character_ambient::CharacterAmbient;
+#[cfg(test)]
+pub(crate) use global_light::mark_drawn_lights;
+pub use global_light::{
+    in_scene_table, new_shared_light_buffer, LightDrawn, LightOwner, SharedLightBuffer,
+    WorldPointLight,
+};
 pub use overrides::LightOverrides;
-pub use prop_probes::{PropProbeSlot, PropProbes, MAX_PROP_PROBES};
+pub use prop_probes::{PropProbeSlot, PropProbes, MAX_PROP_PROBES, PROBE_ROWS};
 // The std430 layout stays in the crate: off-world producers state values through `LightBlob`,
 // never a row index.
-pub(crate) use prop_probes::prop_probe_region_offset;
+#[cfg(feature = "dev")]
+pub(crate) use prop_probes::publish_prop_probes;
+pub(crate) use prop_probes::{prop_probe_region_offset, prop_probe_rows};
 pub use resolve::WmoCrossfade;
 use resolve::{apply_sky_backdrop, setup_lighting, update_time_lighting};
-pub(crate) use sh::prop_probe_coeffs;
 
 /// Scene lighting sampled from `Light.dbc` for the time of day. Colours are sRGB 0..1; `sun_dir` is
 /// the Bevy-space direction the sun's light travels.
@@ -35,13 +43,17 @@ pub struct WowLighting {
     pub sun_dir: Vec3,
     /// The visible sun, camera to sun in Bevy space; unlike the lighting sun it rises and sets.
     pub(crate) celestial_dir: Vec3,
-    /// Distance fog colour, `Light.dbc` IntBand row 7 raw, applied `GL_LINEAR` in-shader in gamma
-    /// space; Bevy's `DistanceFog` blends in linear and would break the gamma invariant.
+    /// Distance fog colour, `Light.dbc` IntBand row 7 raw, applied in-shader in gamma space through
+    /// the reference's curve ([`Self::fog_rate`]); Bevy's `DistanceFog` blends in linear and would
+    /// break the gamma invariant.
     pub fog_color: [f32; 3],
     /// The pushed fog pair from [`resolve::scene_fog`]: `end = min(band end, farclip)` and
     /// `start = frac × end` unclamped, negative under storm: the near veil in rain.
     pub(crate) fog_start: f32,
     pub(crate) fog_end: f32,
+    /// The fog curve's exponent, `factor = linear^rate` (`benilla_formats::FogLaw`): 1 in the old
+    /// world, 1.5 to 7 from map 530, doubled with the camera in liquid there. 0 reads as 1.
+    pub(crate) fog_rate: f32,
     /// The interior fog triple (`DNState+0x80/84/88`): the scene fog lerped toward the claimed
     /// WMO's MFOG by the 4 s [`WmoCrossfade`]. Only content tagged as in a room on the camera's
     /// portal chain reads it: the group's surfaces and liquid and the M2s in it; terrain, ADT
@@ -49,6 +61,8 @@ pub struct WowLighting {
     pub(crate) wmo_fog_color: [f32; 3],
     pub(crate) wmo_fog_start: f32,
     pub(crate) wmo_fog_end: f32,
+    /// The interior triple's rate, crossfaded with it.
+    pub(crate) wmo_fog_rate: f32,
     /// The five sky-dome stops, zenith to horizon (`Atmosphere.sky`, IntBand rows 2-6).
     pub(crate) sky: [[f32; 3]; 5],
     /// Per-kind water tint `[shallow, deep]`: IntBand rows 16/17 (river, lake) and 14/15 (ocean),
@@ -212,6 +226,7 @@ impl Plugin for LightingPlugin {
         // Readers of the resolve run after it.
         configure_lighting_sets(app);
         app.init_resource::<WowLighting>()
+            .init_resource::<CharacterAmbient>()
             .init_resource::<PropProbes>()
             .init_resource::<GameClock>()
             .init_resource::<WorldTime>()
@@ -224,12 +239,14 @@ impl Plugin for LightingPlugin {
                 (update_time_lighting, apply_sky_backdrop)
                     .chain()
                     .in_set(LightingResolveSet)
-                    // The storm blend reads this frame's weather densities.
-                    .after(crate::weather::WeatherTick)
-                    // This frame's game clock, published in the wire-drain stage (`WorldTime`).
-                    .after(crate::schedule::WorldStage::Net)
-                    // This frame's submersion verdict, which the sky-pass suppression also reads.
-                    .after(crate::liquid::SubmersionVerdict),
+                    // The storm blend reads the last weather update's densities: 12340's day and
+                    // night (`0x7816f0` at `0x783394`) runs ahead of its weather (`0x78d170` at
+                    // `0x7833f5`).
+                    .before(crate::weather::WeatherTick)
+                    // This frame's game clock, published in the network poll (`WorldTime`): the
+                    // loop puts the resolve after it.
+                    // The last render's viewer liquid (`0x780620`, read at `0x7f17ce` and `0x7f3245`).
+                    .before(crate::liquid::SubmersionVerdict),
             );
         // The shared light buffer, packed after the resolve and uploaded in the render world.
         global_light::register(app);
